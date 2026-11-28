@@ -1,0 +1,1032 @@
+From 503ca58d47fb9374f088253fb04fb21d62359ac2 Mon Sep 17 00:00:00 2001
+From: JimKnopfIoT <48170499+JimKnopfIoT@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:18:03 +0100
+Subject: [PATCH 3/3] Sailfish OS: landscape, gyro steering and tilt speed
+ control
+
+Everything here is enabled by SAILFISHOS (compile definition and CMake
+option).
+
+Landscape: SDL is asked for QtWayland content orientation "landscape",
+so lipstick configures a landscape window and delivers landscape input.
+The GL buffer is resized to landscape and rotated onto the portrait
+output with wl_surface_set_buffer_transform(). If SDL ever reports a
+portrait window, touch and mouse coordinates are rotated instead.
+STK_SFOS_ROTATION=270 selects the other direction, 0 disables it,
+STK_SFOS_TOUCH_DEBUG=1 prints raw touch events.
+
+Sensors: SDL2 has no sensor backend on Linux. src/sailfish_sensors.cpp
+reads the accelerometer and gyroscope through QtSensors (sensorfw) in a
+thread with its own Qt event loop and feeds them to STK as Android-style
+accelerometer/gyroscope events. Availability is taken from
+connectToBackend() and re-checked when STK asks, so a slow sensorfwd no
+longer hides the gyroscope. The process locale is restored after
+creating the QCoreApplication, otherwise STK writes "0,5" style floats
+into its XML config and reads them back as 0 (no sound).
+
+Controls: the touch device settings offer "Gyroscope (steering)" and
+"Accelerometer (speed)": tilting forward/backward accelerates/brakes
+(multitouch_tilt_throttle), with the neutral angle taken at race start.
+STK's accelerometer steering mode is no longer offered; the pause menu
+cycles steering wheel -> gyroscope -> gyroscope + accelerometer.
+"Auto acceleration" is labelled as a steering wheel option. German
+translations for the new labels are added.
+
+First-run defaults: touch race GUI on, glow, bloom, light shafts and
+512 px shadows on, 60 fps cap to save battery.
+
+LLM assisted development
+---
+ CMakeLists.txt                                |   5 +
+ .../android/multitouch_settings.stkgui        |  12 +-
+ data/po/de.po                                 |  13 +
+ .../source/Irrlicht/CIrrDeviceSDL.cpp         | 281 ++++++++++++++++++
+ lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.h  |   3 +
+ .../source/Irrlicht/COGLES2Driver.cpp         |   9 +
+ src/config/user_config.hpp                    |  26 +-
+ src/input/input_manager.cpp                   |  49 +++
+ src/input/input_manager.hpp                   |   3 +
+ src/sailfish_sensors.cpp                      | 136 +++++++++
+ .../dialogs/multitouch_settings_dialog.cpp    |  43 ++-
+ .../dialogs/race_paused_dialog.cpp            |  24 +-
+ 12 files changed, 582 insertions(+), 22 deletions(-)
+ create mode 100644 src/sailfish_sensors.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d2d5af5..128e50d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -628,6 +628,11 @@ else()
+     if (NOT WIN32)
+         target_link_libraries(supertuxkart ${PTHREAD_LIBRARY})
+     endif()
++    if (SAILFISHOS)
++        # tilt/gyro steering via QtSensors (sensorfw), see src/sailfish_sensors.cpp
++        find_package(Qt5 REQUIRED COMPONENTS Core Sensors)
++        target_link_libraries(supertuxkart Qt5::Core Qt5::Sensors)
++    endif()
+ endif()
+ 
+ # SQLITE
+diff --git a/data/gui/dialogs/android/multitouch_settings.stkgui b/data/gui/dialogs/android/multitouch_settings.stkgui
+index 9a3ed81..e4265eb 100644
+--- a/data/gui/dialogs/android/multitouch_settings.stkgui
++++ b/data/gui/dialogs/android/multitouch_settings.stkgui
+@@ -32,26 +32,26 @@
+         </div>
+ 
+         <div width="75%" layout="horizontal-row" proportion="1">
+-            <label proportion="1" align="center" text_align="right" I18N="In the multitouch settings screen" text="Auto acceleration"/>
++            <label proportion="1" align="center" text_align="right" I18N="In the multitouch settings screen" text="Auto acceleration (steering wheel)"/>
+             <div proportion="1" align="center" height="fit" layout="horizontal-row" >
+                 <spacer width="40" height="10" />
+                 <checkbox id="auto_acceleration"/>
+             </div>
+         </div>
+ 
++
+         <div width="75%" layout="horizontal-row" proportion="1">
+-            <label proportion="1" align="center" text_align="right" I18N="In the multitouch settings screen" text="Accelerometer"/>
++            <label proportion="1" align="center" text_align="right" I18N="In the multitouch settings screen" text="Gyroscope (steering)"/>
+             <div proportion="1" align="center" height="fit" layout="horizontal-row" >
+                 <spacer width="40" height="10" />
+-                <checkbox id="accelerometer"/>
++                <checkbox id="gyroscope"/>
+             </div>
+         </div>
+-
+         <div width="75%" layout="horizontal-row" proportion="1">
+-            <label proportion="1" align="center" text_align="right" I18N="In the multitouch settings screen" text="Gyroscope"/>
++            <label proportion="1" align="center" text_align="right" I18N="In the multitouch settings screen" text="Accelerometer (speed)"/>
+             <div proportion="1" align="center" height="fit" layout="horizontal-row" >
+                 <spacer width="40" height="10" />
+-                <checkbox id="gyroscope"/>
++                <checkbox id="tilt_throttle"/>
+             </div>
+         </div>
+ 
+diff --git a/data/po/de.po b/data/po/de.po
+index ae3d977..b8eb24d 100644
+--- a/data/po/de.po
++++ b/data/po/de.po
+@@ -6874,3 +6874,16 @@ msgstr "Solltest du mehr Stabilität benötigen, verwende die stabile Version: %
+ #: net.supertuxkart.SuperTuxKart.metainfo.xml:45
+ msgid "SuperTuxKart Team"
+ msgstr "SuperTuxKart-Team"
++
++#. I18N: Sailfish OS port, multitouch settings screen and pause menu
++msgid "Gyroscope (steering)"
++msgstr "Gyroskop (Lenken)"
++
++msgid "Accelerometer (speed)"
++msgstr "Beschleunigungsmesser (Geschwindigkeit)"
++
++msgid "Gyroscope + Accelerometer"
++msgstr "Gyroskop + Beschleunigungsmesser"
++
++msgid "Auto acceleration (steering wheel)"
++msgstr "Automatische Beschleunigung (Lenkrad)"
+diff --git a/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.cpp b/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.cpp
+index 9bbeb96..e8a92f4 100644
+--- a/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.cpp
++++ b/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.cpp
+@@ -52,6 +52,88 @@ namespace irr
+ 
+ } // end namespace irr
+ 
++
++#ifdef SAILFISHOS
++// ---------------------------------------------------------------------------
++// Sailfish OS: landscape on a portrait-only compositor.
++// The GL buffer is rendered in landscape and handed to lipstick with
++// wl_surface_set_buffer_transform(), lipstick rotates it onto the portrait
++// output. SDL keeps reporting the portrait window, so sizes and touch/mouse
++// coordinates are swapped/rotated here. STK_SFOS_ROTATION=0 disables it,
++// 90 (default) / 270 select the direction.
++#include <SDL_syswm.h>
++#include <wayland-client.h>
++#include <wayland-egl.h>
++static int g_sfos_rotation = -1;
++static struct wl_egl_window* g_sfos_egl_window = NULL;
++static struct wl_surface* g_sfos_surface = NULL;
++static int sfos_rotation()
++{
++	if (g_sfos_rotation < 0)
++	{
++		const char* e = getenv("STK_SFOS_ROTATION");
++		g_sfos_rotation = e ? atoi(e) : 90;
++		if (g_sfos_rotation != 90 && g_sfos_rotation != 270)
++			g_sfos_rotation = 0;
++	}
++	return g_sfos_rotation;
++}
++extern "C" int irr_sfos_landscape()
++{
++	return sfos_rotation() != 0 && g_sfos_egl_window != NULL;
++}
++// True if SDL reports a portrait window: then input arrives in portrait
++// coordinates and must be rotated. With the QtWayland content orientation
++// hint lipstick already configures a landscape window and sends landscape
++// input, nothing to do then.
++static bool g_sfos_input_portrait = false;
++// normalized portrait (tx,ty) -> normalized landscape (lx,ly)
++static void sfos_map_touch(float tx, float ty, float* lx, float* ly)
++{
++	if (!g_sfos_input_portrait)
++	{
++		*lx = tx;
++		*ly = ty;
++		return;
++	}
++	if (sfos_rotation() == 90)
++	{
++		*lx = ty;
++		*ly = 1.0f - tx;
++	}
++	else
++	{
++		*lx = 1.0f - ty;
++		*ly = tx;
++	}
++}
++static void sfos_resize_buffer(SDL_Window* window)
++{
++	if (!g_sfos_egl_window)
++		return;
++	int dw = 0, dh = 0;
++	SDL_GL_GetDrawableSize(window, &dw, &dh);
++	if (dw > 0 && dh > 0)
++	{
++		// buffer is always landscape, the (portrait) surface is rotated
++		int lw = dw > dh ? dw : dh;
++		int lh = dw > dh ? dh : dw;
++		wl_egl_window_resize(g_sfos_egl_window, lw, lh, 0, 0);
++	}
++}
++extern "C" void sfos_sensors_init();
++extern "C" int sfos_sensors_has_accelerometer();
++extern "C" int sfos_sensors_has_gyroscope();
++extern "C" void sfos_sensors_enable_accelerometer(int on);
++extern "C" void sfos_sensors_enable_gyroscope(int on);
++extern "C" int sfos_sensors_read_accelerometer(unsigned* seq, float* x, float* y, float* z);
++extern "C" int sfos_sensors_read_gyroscope(unsigned* seq, float* x, float* y, float* z);
++static const s32 SFOS_SENSOR_INSTANCE = 0x5f05;
++static unsigned g_sfos_acc_seq = 0, g_sfos_gyro_seq = 0;
++#else
++extern "C" int irr_sfos_landscape() { return 0; }
++#endif
++
+ extern "C" void init_objc(SDL_SysWMinfo* info, float* top, float* bottom, float* left, float* right);
+ extern "C" void enable_momentum_scroll();
+ extern "C" int handle_app_event(void* userdata, SDL_Event* event);
+@@ -182,12 +264,50 @@ CIrrDeviceSDL::CIrrDeviceSDL(const SIrrlichtCreationParameters& param)
+ 				else if (SDL_SensorGetDeviceType(i) == SDL_SENSOR_GYRO)
+ 					GyroscopeIndex = i;
+ 			}
++#endif
++#ifdef SAILFISHOS
++			sfos_sensors_init();
++			if (AccelerometerIndex == -1 && sfos_sensors_has_accelerometer())
++				AccelerometerIndex = SFOS_SENSOR_INSTANCE;
++			if (GyroscopeIndex == -1 && sfos_sensors_has_gyroscope())
++				GyroscopeIndex = SFOS_SENSOR_INSTANCE;
++			os::Printer::log(sfos_sensors_has_accelerometer() ?
++				"Sailfish OS: accelerometer available" : "Sailfish OS: no accelerometer",
++				ELL_INFORMATION);
++			os::Printer::log(sfos_sensors_has_gyroscope() ?
++				"Sailfish OS: gyroscope available" : "Sailfish OS: no gyroscope",
++				ELL_INFORMATION);
+ #endif
+ 		}
+ 		else
+ 			return;
+ 	}
+ 
++#ifdef SAILFISHOS
++	if (Window && sfos_rotation() != 0 &&
++		(CreationParams.DriverType == video::EDT_OGLES2 ||
++		 CreationParams.DriverType == video::EDT_OPENGL))
++	{
++		SDL_SysWMinfo wm;
++		SDL_VERSION(&wm.version);
++		if (SDL_GetWindowWMInfo(Window, &wm) && wm.subsystem == SDL_SYSWM_WAYLAND &&
++			wm.info.wl.surface && wm.info.wl.egl_window)
++		{
++			g_sfos_surface = wm.info.wl.surface;
++			g_sfos_egl_window = wm.info.wl.egl_window;
++			wl_surface_set_buffer_transform(g_sfos_surface,
++				sfos_rotation() == 90 ? WL_OUTPUT_TRANSFORM_90 : WL_OUTPUT_TRANSFORM_270);
++			sfos_resize_buffer(Window);
++			int ww = 0, wh = 0;
++			SDL_GetWindowSize(Window, &ww, &wh);
++			g_sfos_input_portrait = wh > ww;
++			Width = ww > wh ? ww : wh;
++			Height = ww > wh ? wh : ww;
++			CreationParams.WindowSize = core::dimension2d<u32>(Width, Height);
++			os::Printer::log("Sailfish OS: landscape via wl_surface buffer transform", ELL_INFORMATION);
++		}
++	}
++#endif
+ 	// create cursor control
+ 	CursorControl = new CCursorControl(this);
+ 
+@@ -245,6 +365,14 @@ CIrrDeviceSDL::~CIrrDeviceSDL()
+ 
+ bool CIrrDeviceSDL::activateAccelerometer(float updateInterval)
+ {
++#ifdef SAILFISHOS
++	if (AccelerometerIndex == SFOS_SENSOR_INSTANCE)
++	{
++		sfos_sensors_enable_accelerometer(1);
++		AccelerometerInstance = SFOS_SENSOR_INSTANCE;
++		return true;
++	}
++#endif
+ #if SDL_VERSION_ATLEAST(2, 0, 9)
+ 	if (AccelerometerInstance == -1 && AccelerometerIndex != -1)
+ 	{
+@@ -259,6 +387,14 @@ bool CIrrDeviceSDL::activateAccelerometer(float updateInterval)
+ 
+ bool CIrrDeviceSDL::deactivateAccelerometer()
+ {
++#ifdef SAILFISHOS
++	if (AccelerometerInstance == SFOS_SENSOR_INSTANCE)
++	{
++		sfos_sensors_enable_accelerometer(0);
++		AccelerometerInstance = -1;
++		return true;
++	}
++#endif
+ #if SDL_VERSION_ATLEAST(2, 0, 9)
+ 	if (AccelerometerInstance == -1)
+ 		return false;
+@@ -280,12 +416,25 @@ bool CIrrDeviceSDL::isAccelerometerActive()
+ 
+ bool CIrrDeviceSDL::isAccelerometerAvailable()
+ {
++#ifdef SAILFISHOS
++	// sensorfw may come up after the device; ask again
++	if (AccelerometerIndex == -1 && sfos_sensors_has_accelerometer())
++		AccelerometerIndex = SFOS_SENSOR_INSTANCE;
++#endif
+ 	return AccelerometerIndex != -1;
+ }
+ 
+ 
+ bool CIrrDeviceSDL::activateGyroscope(float updateInterval)
+ {
++#ifdef SAILFISHOS
++	if (GyroscopeIndex == SFOS_SENSOR_INSTANCE)
++	{
++		sfos_sensors_enable_gyroscope(1);
++		GyroscopeInstance = SFOS_SENSOR_INSTANCE;
++		return true;
++	}
++#endif
+ #if SDL_VERSION_ATLEAST(2, 0, 9)
+ 	if (GyroscopeInstance == -1 && GyroscopeIndex != -1)
+ 	{
+@@ -300,6 +449,14 @@ bool CIrrDeviceSDL::activateGyroscope(float updateInterval)
+ 
+ bool CIrrDeviceSDL::deactivateGyroscope()
+ {
++#ifdef SAILFISHOS
++	if (GyroscopeInstance == SFOS_SENSOR_INSTANCE)
++	{
++		sfos_sensors_enable_gyroscope(0);
++		GyroscopeInstance = -1;
++		return true;
++	}
++#endif
+ #if SDL_VERSION_ATLEAST(2, 0, 9)
+ 	if (GyroscopeInstance == -1)
+ 		return false;
+@@ -321,6 +478,11 @@ bool CIrrDeviceSDL::isGyroscopeActive()
+ 
+ bool CIrrDeviceSDL::isGyroscopeAvailable()
+ {
++#ifdef SAILFISHOS
++	// sensorfw may come up after the device; ask again
++	if (GyroscopeIndex == -1 && sfos_sensors_has_gyroscope())
++		GyroscopeIndex = SFOS_SENSOR_INSTANCE;
++#endif
+ 	return GyroscopeIndex != -1;
+ }
+ 
+@@ -423,6 +585,21 @@ bool CIrrDeviceSDL::createWindow()
+ 		}
+ 	}
+ 
++#ifdef SAILFISHOS
++	if (sfos_rotation() != 0)
++	{
++		SDL_SetHint(SDL_HINT_QTWAYLAND_CONTENT_ORIENTATION,
++			sfos_rotation() == 90 ? "landscape" : "inverted-landscape");
++		// The SDL window must stay portrait (that is what lipstick shows),
++		// only the GL buffer is landscape.
++		SDL_DisplayMode dm;
++		if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0)
++		{
++			CreationParams.WindowSize.Width = dm.w < dm.h ? dm.w : dm.h;
++			CreationParams.WindowSize.Height = dm.w < dm.h ? dm.h : dm.w;
++		}
++	}
++#endif
+ 	u32 flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
+ #if !defined(ANDROID) && !defined(__SWITCH__)
+ 	if (CreationParams.DriverType == video::EDT_OPENGL ||
+@@ -745,8 +922,52 @@ bool CIrrDeviceSDL::run()
+ 	SEvent irrevent;
+ 	SDL_Event SDL_event;
+ 
++#ifdef SAILFISHOS
++	{
++		// Readings are in natural (portrait) device axes like on Android;
++		// for the 270 degree landscape the device is upside down.
++		const float sign = sfos_rotation() == 270 ? -1.0f : 1.0f;
++		float x, y, z;
++		if (AccelerometerInstance == SFOS_SENSOR_INSTANCE &&
++			sfos_sensors_read_accelerometer(&g_sfos_acc_seq, &x, &y, &z))
++		{
++			SEvent ev;
++			ev.EventType = irr::EET_ACCELEROMETER_EVENT;
++			ev.AccelerometerEvent.X = sign * x;
++			ev.AccelerometerEvent.Y = sign * y;
++			ev.AccelerometerEvent.Z = z;
++			postEventFromUser(ev);
++		}
++		if (GyroscopeInstance == SFOS_SENSOR_INSTANCE &&
++			sfos_sensors_read_gyroscope(&g_sfos_gyro_seq, &x, &y, &z))
++		{
++			SEvent ev;
++			ev.EventType = irr::EET_GYROSCOPE_EVENT;
++			ev.GyroscopeEvent.X = sign * x;
++			ev.GyroscopeEvent.Y = sign * y;
++			ev.GyroscopeEvent.Z = z;
++			postEventFromUser(ev);
++		}
++	}
++#endif
++
+ 	while ( !Close && SDL_PollEvent( &SDL_event ) )
+ 	{
++#ifdef SAILFISHOS
++		if (getenv("STK_SFOS_TOUCH_DEBUG") &&
++			(SDL_event.type == SDL_FINGERDOWN || SDL_event.type == SDL_MOUSEBUTTONDOWN))
++		{
++			int ww = 0, wh = 0;
++			SDL_GetWindowSize(Window, &ww, &wh);
++			if (SDL_event.type == SDL_FINGERDOWN)
++				fprintf(stderr, "SFOS ev finger %.3f %.3f win %dx%d screen %ux%u\n",
++					SDL_event.tfinger.x, SDL_event.tfinger.y, ww, wh,
++					getRealScreenSize().Width, getRealScreenSize().Height);
++			else
++				fprintf(stderr, "SFOS ev mouse %d %d which %u win %dx%d\n",
++					SDL_event.button.x, SDL_event.button.y, SDL_event.button.which, ww, wh);
++		}
++#endif
+ 		switch ( SDL_event.type )
+ 		{
+ #if defined(MOBILE_STK) && !defined(IOS_STK)
+@@ -817,6 +1038,23 @@ bool CIrrDeviceSDL::run()
+ 				removeTouchId(SDL_event.tfinger.fingerId);
+ 			irrevent.TouchInput.X = SDL_event.tfinger.x * getRealScreenSize().Width;
+ 			irrevent.TouchInput.Y = SDL_event.tfinger.y * getRealScreenSize().Height;
++#ifdef SAILFISHOS
++			if (irr_sfos_landscape())
++			{
++				float lx, ly;
++				sfos_map_touch(SDL_event.tfinger.x, SDL_event.tfinger.y, &lx, &ly);
++				irrevent.TouchInput.X = lx * getRealScreenSize().Width;
++				irrevent.TouchInput.Y = ly * getRealScreenSize().Height;
++				if (SDL_event.type == SDL_FINGERDOWN && getenv("STK_SFOS_TOUCH_DEBUG"))
++				{
++					char buf[160];
++					snprintf(buf, sizeof(buf), "SFOS touch raw %.3f %.3f -> %d %d",
++						SDL_event.tfinger.x, SDL_event.tfinger.y,
++						irrevent.TouchInput.X, irrevent.TouchInput.Y);
++					fprintf(stderr, "%s\n", buf);
++				}
++			}
++#endif
+ 			postEventFromUser(irrevent);
+ 			break;
+ 
+@@ -843,6 +1081,12 @@ bool CIrrDeviceSDL::run()
+ 			irrevent.MouseInput.Event = irr::EMIE_MOUSE_MOVED;
+ 			MouseX = irrevent.MouseInput.X = SDL_event.motion.x * getNativeScaleX();
+ 			MouseY = irrevent.MouseInput.Y = SDL_event.motion.y * getNativeScaleY();
++#ifdef SAILFISHOS
++			if (irr_sfos_landscape())
++				sfosMapMouse(SDL_event.motion.x, SDL_event.motion.y,
++					&irrevent.MouseInput.X, &irrevent.MouseInput.Y),
++				MouseX = irrevent.MouseInput.X, MouseY = irrevent.MouseInput.Y;
++#endif
+ 			irrevent.MouseInput.ButtonStates = MouseButtonStates;
+ 
+ 			postEventFromUser(irrevent);
+@@ -854,6 +1098,11 @@ bool CIrrDeviceSDL::run()
+ 			irrevent.EventType = irr::EET_MOUSE_INPUT_EVENT;
+ 			irrevent.MouseInput.X = SDL_event.button.x * getNativeScaleX();
+ 			irrevent.MouseInput.Y = SDL_event.button.y * getNativeScaleY();
++#ifdef SAILFISHOS
++			if (irr_sfos_landscape())
++				sfosMapMouse(SDL_event.button.x, SDL_event.button.y,
++					&irrevent.MouseInput.X, &irrevent.MouseInput.Y);
++#endif
+ 
+ 			irrevent.MouseInput.Event = irr::EMIE_MOUSE_MOVED;
+ 
+@@ -1030,6 +1279,19 @@ bool CIrrDeviceSDL::run()
+ 
+ void CIrrDeviceSDL::handleNewSize(u32 width, u32 height)
+ {
++#ifdef SAILFISHOS
++	if (irr_sfos_landscape())
++	{
++		g_sfos_input_portrait = height > width;
++		if (height > width)
++		{
++			u32 t = width;
++			width = height;
++			height = t;
++		}
++		sfos_resize_buffer(Window);
++	}
++#endif
+ 	if (width != Width || height != Height)
+ 	{
+ 		Width = width;
+@@ -1115,6 +1377,12 @@ video::IVideoModeList* CIrrDeviceSDL::getVideoModeList()
+ 		SDL_DisplayMode mode = { SDL_PIXELFORMAT_UNKNOWN, 0, 0, 0, 0 };
+ 		if (SDL_GetDesktopDisplayMode(0, &mode) == 0)
+ 		{
++#ifdef SAILFISHOS
++			if (sfos_rotation() != 0 && mode.h > mode.w)
++			{
++				int t = mode.w; mode.w = mode.h; mode.h = t;
++			}
++#endif
+ 			VideoModeList.setDesktop(SDL_BITSPERPIXEL(mode.format),
+ 				core::dimension2d<u32>(mode.w, mode.h));
+ 		}
+@@ -1672,6 +1940,19 @@ void CIrrDeviceSDL::createGUIAndVulkanScene()
+ }
+ 
+ 
++#ifdef SAILFISHOS
++void CIrrDeviceSDL::sfosMapMouse(s32 x, s32 y, s32* ox, s32* oy) const
++{
++	int ww = 1, wh = 1;
++	SDL_GetWindowSize(Window, &ww, &wh);
++	float lx, ly;
++	sfos_map_touch((float)x / (float)ww, (float)y / (float)wh, &lx, &ly);
++	*ox = (s32)(lx * getRealScreenSize().Width);
++	*oy = (s32)(ly * getRealScreenSize().Height);
++}
++#endif
++
++
+ const core::dimension2du& CIrrDeviceSDL::getRealScreenSize() const
+ {
+ 	static core::dimension2du ss;
+diff --git a/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.h b/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.h
+index c773561..c566870 100644
+--- a/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.h
++++ b/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.h
+@@ -113,6 +113,9 @@ class MoltenVK;
+ 		}
+ 
+ 		SDL_Window* getWindow() const { return Window; }
++#ifdef SAILFISHOS
++		void sfosMapMouse(s32 x, s32 y, s32* ox, s32* oy) const;
++#endif
+ 
+ #ifdef IOS_STK
+ 		const SDL_SysWMinfo& getWMInfo() const { return Info; }
+diff --git a/lib/irrlicht/source/Irrlicht/COGLES2Driver.cpp b/lib/irrlicht/source/Irrlicht/COGLES2Driver.cpp
+index 2b81c55..55d9a14 100644
+--- a/lib/irrlicht/source/Irrlicht/COGLES2Driver.cpp
++++ b/lib/irrlicht/source/Irrlicht/COGLES2Driver.cpp
+@@ -10,6 +10,7 @@
+ #include "CNullDriver.h"
+ 
+ #ifdef _IRR_COMPILE_WITH_OGLES2_
++extern "C" int irr_sfos_landscape();
+ 
+ #include "COGLES2Texture.h"
+ #include "COGLES2MaterialRenderer.h"
+@@ -2225,6 +2226,14 @@ namespace video
+ 		int real_width = Params.WindowSize.Width;
+ 		int real_height = Params.WindowSize.Height;
+ 		SDL_GL_GetDrawableSize(Params.m_sdl_window, &real_width, &real_height);
++#ifdef SAILFISHOS
++		if (irr_sfos_landscape() && real_height > real_width)
++		{
++			int t = real_width;
++			real_width = real_height;
++			real_height = t;
++		}
++#endif
+ 		core::dimension2du s(real_width, real_height);
+ 		CNullDriver::OnResize(s);
+ 		BridgeCalls->setViewport(core::rect<s32>(0, 0, s.Width, s.Height));
+diff --git a/src/config/user_config.hpp b/src/config/user_config.hpp
+index 4495c67..f46e124 100644
+--- a/src/config/user_config.hpp
++++ b/src/config/user_config.hpp
+@@ -20,6 +20,14 @@
+ #ifndef HEADER_USER_CONFIG_HPP
+ #define HEADER_USER_CONFIG_HPP
+ 
++// Sailfish OS build: different
++// first-run defaults (touch race GUI, more effects, 60 fps cap for battery).
++#ifdef SAILFISHOS
++#  define SFOS_DEFAULT(sfos, upstream) (sfos)
++#else
++#  define SFOS_DEFAULT(sfos, upstream) (upstream)
++#endif
++
+ /* The following config versions are currently used:
+    0: the 0.2 release config file, without config-version number
+       (so that defaults to 0)
+@@ -540,7 +548,7 @@ namespace UserConfigParams
+             "Enable multitouch support: 0 = disabled, 1 = if available, 2 = enabled") );
+ 
+     PARAM_PREFIX BoolUserConfigParam         m_multitouch_draw_gui
+-            PARAM_DEFAULT( BoolUserConfigParam(false, "multitouch_draw_gui",
++            PARAM_DEFAULT( BoolUserConfigParam(SFOS_DEFAULT(true, false), "multitouch_draw_gui",
+             &m_multitouch_group,
+             "Enable multitouch race GUI"));
+ 
+@@ -549,6 +557,12 @@ namespace UserConfigParams
+             &m_multitouch_group,
+             "Draw steering wheel on right side.") );
+ 
++    PARAM_PREFIX BoolUserConfigParam         m_multitouch_tilt_throttle
++            PARAM_DEFAULT( BoolUserConfigParam(SFOS_DEFAULT(true, false), "multitouch_tilt_throttle",
++            &m_multitouch_group,
++            "With accelerometer steering: tilt forward/backward to accelerate/brake "
++            "(Sailfish OS build)"));
++
+     PARAM_PREFIX BoolUserConfigParam         m_multitouch_auto_acceleration
+             PARAM_DEFAULT( BoolUserConfigParam(false, "multitouch_auto_acceleration",
+             &m_multitouch_group,
+@@ -658,7 +672,7 @@ namespace UserConfigParams
+             PARAM_DEFAULT(  BoolUserConfigParam(false, "show_speedrun_timer",
+                             &m_video_group, "Display the speedrun timer") );
+     PARAM_PREFIX IntUserConfigParam         m_max_fps
+-            PARAM_DEFAULT(  IntUserConfigParam(120, "max_fps",
++            PARAM_DEFAULT(  IntUserConfigParam(SFOS_DEFAULT(60, 120), "max_fps",
+                        &m_video_group, "Maximum fps, should be at least 60") );
+     PARAM_PREFIX BoolUserConfigParam        m_force_legacy_device
+         PARAM_DEFAULT(BoolUserConfigParam(false, "force_legacy_device",
+@@ -679,13 +693,13 @@ namespace UserConfigParams
+         &m_video_group, "Enable high definition textures. Bit flag: "
+                         "bit 0 = enabled/disabled; bit 1 = set by user/set as default"));
+     PARAM_PREFIX BoolUserConfigParam        m_glow
+-        PARAM_DEFAULT(BoolUserConfigParam(false, "enable_glow",
++        PARAM_DEFAULT(BoolUserConfigParam(SFOS_DEFAULT(true, false), "enable_glow",
+         &m_video_group, "Enable Glow"));
+     PARAM_PREFIX BoolUserConfigParam        m_bloom
+-        PARAM_DEFAULT(BoolUserConfigParam(false, "enable_bloom",
++        PARAM_DEFAULT(BoolUserConfigParam(SFOS_DEFAULT(true, false), "enable_bloom",
+         &m_video_group, "Enable Bloom"));
+     PARAM_PREFIX BoolUserConfigParam        m_light_shaft
+-        PARAM_DEFAULT(BoolUserConfigParam(false, "enable_light_shaft",
++        PARAM_DEFAULT(BoolUserConfigParam(SFOS_DEFAULT(true, false), "enable_light_shaft",
+         &m_video_group, "Enable Light Shafts"));
+     PARAM_PREFIX BoolUserConfigParam        m_dynamic_lights
+         PARAM_DEFAULT(BoolUserConfigParam(true, "enable_dynamic_lights",
+@@ -1006,7 +1020,7 @@ namespace UserConfigParams
+                            "light_scatter", &m_graphics_quality,
+                            "Enable light scattering shaders") );
+     PARAM_PREFIX IntUserConfigParam          m_shadows_resolution
+-            PARAM_DEFAULT( IntUserConfigParam(0,
++            PARAM_DEFAULT( IntUserConfigParam(SFOS_DEFAULT(512, 0),
+                            "shadows_resolution", &m_graphics_quality,
+                            "Shadow resolution (0 = disabled") );
+     PARAM_PREFIX BoolUserConfigParam          m_pcss
+diff --git a/src/input/input_manager.cpp b/src/input/input_manager.cpp
+index 99cff96..c1d1bde 100644
+--- a/src/input/input_manager.cpp
++++ b/src/input/input_manager.cpp
+@@ -39,6 +39,7 @@
+ #include "karts/controller/controller.hpp"
+ #include "modes/demo_world.hpp"
+ #include "modes/world.hpp"
++#include <cmath>
+ #include "network/network_config.hpp"
+ #include "network/protocols/client_lobby.hpp"
+ #include "network/rewind_manager.hpp"
+@@ -1248,6 +1249,10 @@ EventPropagation InputManager::input(const SEvent& event)
+             {
+                 device->updateAxisX(float(event.AccelerometerEvent.Y) / factor);
+             }
++#ifdef SAILFISHOS
++            handleTiltThrottle(device, (float)event.AccelerometerEvent.X,
++                               (float)event.AccelerometerEvent.Z);
++#endif
+         }
+     }
+     else if (event.EventType == EET_GYROSCOPE_EVENT)
+@@ -1432,3 +1437,47 @@ void InputManager::setMode(InputDriverMode new_mode)
+     }
+ }
+ 
++#ifdef SAILFISHOS
++// ----------------------------------------------------------------------------
++/** Sailfish OS: tilt forward/backward to accelerate/brake while
++ *  steering with the accelerometer or gyroscope. The pitch is the angle between the screen
++ *  and the vertical (0 = upright, 90 deg = flat on the table). The neutral
++ *  angle is taken from the first reading of each race; tilting the top edge
++ *  away (towards flat) accelerates, tilting it back brakes. A pressed on-screen
++ *  accelerate/brake button always wins.
++ */
++void InputManager::handleTiltThrottle(MultitouchDevice* device, float x, float z)
++{
++    static World* calibrated_world = NULL;
++    static float neutral = 0.0f;
++
++    if (!UserConfigParams::m_multitouch_tilt_throttle ||
++        (UserConfigParams::m_multitouch_controls != MULTITOUCH_CONTROLS_ACCELEROMETER &&
++         UserConfigParams::m_multitouch_controls != MULTITOUCH_CONTROLS_GYROSCOPE))
++        return;
++    World* world = World::getWorld();
++    if (!world)
++        return;
++
++    for (unsigned int i = 0; i < device->getButtonsCount(); i++)
++    {
++        MultitouchButton* b = device->getButton(i);
++        if (b->pressed && (b->type == MultitouchButtonType::BUTTON_UP_DOWN ||
++                           b->type == MultitouchButtonType::BUTTON_STEERING))
++            return;
++    }
++
++    const float pitch = atan2f(z, fabsf(x)) * 180.0f / (float)M_PI;
++    if (calibrated_world != world)
++    {
++        calibrated_world = world;
++        neutral = pitch;
++    }
++    // 25 degrees of tilt give full throttle/brake, the device deadzone
++    // (multitouch_deadzone) applies on top of it.
++    float value = (pitch - neutral) / 25.0f;
++    value = std::max(-1.0f, std::min(1.0f, value));
++    // updateAxisY: negative = accelerate, positive = brake
++    device->updateAxisY(-value);
++}   // handleTiltThrottle
++#endif
+diff --git a/src/input/input_manager.hpp b/src/input/input_manager.hpp
+index 4eedbe6..c1ebf7d 100644
+--- a/src/input/input_manager.hpp
++++ b/src/input/input_manager.hpp
+@@ -43,6 +43,9 @@ class SDLController;
+   */
+ class InputManager: public NoCopy
+ {
++#ifdef SAILFISHOS
++    void handleTiltThrottle(class MultitouchDevice* device, float x, float z);
++#endif
+ public:
+     enum InputDriverMode
+     {
+diff --git a/src/sailfish_sensors.cpp b/src/sailfish_sensors.cpp
+new file mode 100644
+index 0000000..9130d7f
+--- /dev/null
++++ b/src/sailfish_sensors.cpp
+@@ -0,0 +1,136 @@
++//  SuperTuxKart - Sailfish OS sensor bridge
++//
++//  SDL2 has no sensor backend on Linux, so STK's tilt (accelerometer) and
++//  gyroscope steering is unavailable on Sailfish OS. This reads the sensors
++//  through QtSensors (sensorfw) in a private thread with its own Qt event loop
++//  and hands the latest readings to the Irrlicht SDL device, which turns them
++//  into EET_ACCELEROMETER_EVENT / EET_GYROSCOPE_EVENT like on Android.
++//  Units follow Android: m/s^2 and rad/s in the device's natural (portrait)
++//  coordinate system.
++
++#ifdef SAILFISHOS
++
++#include <QCoreApplication>
++#include <QAccelerometer>
++#include <QGyroscope>
++#include <QThread>
++#include <atomic>
++#include <cmath>
++#include <mutex>
++#include <thread>
++#include <clocale>
++#include <string>
++
++namespace
++{
++std::mutex g_mutex;
++float g_acc[3] = {0, 0, 0};
++float g_gyro[3] = {0, 0, 0};
++unsigned g_acc_seq = 0, g_gyro_seq = 0;
++std::atomic<int> g_state(0); // 0 not started, 1 starting, 2 running, -1 failed
++std::atomic<bool> g_has_acc(false), g_has_gyro(false);
++std::atomic<bool> g_want_acc(false), g_want_gyro(false);
++
++void sensorThread()
++{
++    static int argc = 1;
++    static char name[] = "supertuxkart";
++    static char* argv[] = { name, nullptr };
++    QCoreApplication* app = QCoreApplication::instance();
++    if (!app)
++    {
++        // QCoreApplication calls setlocale(LC_ALL, ""), which would make STK
++        // write "0,5" instead of "0.5" into its XML files (German locale).
++        // Restore the process locale STK had before.
++        std::string old_locale = setlocale(LC_ALL, nullptr);
++        app = new QCoreApplication(argc, argv);
++        setlocale(LC_ALL, old_locale.c_str());
++    }
++
++    QAccelerometer* acc = new QAccelerometer();
++    QGyroscope* gyro = new QGyroscope();
++    acc->setDataRate(50);
++    gyro->setDataRate(50);
++
++    QObject::connect(acc, &QAccelerometer::readingChanged, [acc]() {
++        QAccelerometerReading* r = acc->reading();
++        if (!r)
++            return;
++        std::lock_guard<std::mutex> lock(g_mutex);
++        g_acc[0] = r->x(); g_acc[1] = r->y(); g_acc[2] = r->z();
++        g_acc_seq++;
++    });
++    QObject::connect(gyro, &QGyroscope::readingChanged, [gyro]() {
++        QGyroscopeReading* r = gyro->reading();
++        if (!r)
++            return;
++        // QtSensors: degrees/s, Android/STK: rad/s
++        const float k = (float)(M_PI / 180.0);
++        std::lock_guard<std::mutex> lock(g_mutex);
++        g_gyro[0] = r->x() * k; g_gyro[1] = r->y() * k; g_gyro[2] = r->z() * k;
++        g_gyro_seq++;
++    });
++
++    // Availability = a sensorfw backend exists for the sensor type. Do not
++    // probe with start()/stop(): that can fail transiently while sensorfwd
++    // is still setting the sensor up, and the result was never re-checked.
++    g_has_acc = acc->connectToBackend();
++    g_has_gyro = gyro->connectToBackend();
++    g_state = 2;
++
++    // Poll the wanted state from STK's thread while running the event loop.
++    bool acc_on = false, gyro_on = false;
++    while (true)
++    {
++        if (g_want_acc != acc_on && g_has_acc)
++        {
++            acc_on = g_want_acc;
++            acc_on ? (void)acc->start() : acc->stop();
++        }
++        if (g_want_gyro != gyro_on && g_has_gyro)
++        {
++            gyro_on = g_want_gyro;
++            gyro_on ? (void)gyro->start() : gyro->stop();
++        }
++        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
++        QThread::msleep((acc_on || gyro_on) ? 5 : 100);
++    }
++}
++}   // namespace
++
++extern "C" void sfos_sensors_init()
++{
++    int expected = 0;
++    if (!g_state.compare_exchange_strong(expected, 1))
++        return;
++    std::thread(sensorThread).detach();
++    // wait (bounded) for the probe so availability is known at startup
++    for (int i = 0; i < 200 && g_state == 1; i++)
++        std::this_thread::sleep_for(std::chrono::milliseconds(10));
++}
++
++extern "C" int sfos_sensors_has_accelerometer() { return g_has_acc ? 1 : 0; }
++extern "C" int sfos_sensors_has_gyroscope() { return g_has_gyro ? 1 : 0; }
++extern "C" void sfos_sensors_enable_accelerometer(int on) { g_want_acc = on != 0; }
++extern "C" void sfos_sensors_enable_gyroscope(int on) { g_want_gyro = on != 0; }
++
++// Returns 1 if a reading newer than *seq is available.
++extern "C" int sfos_sensors_read_accelerometer(unsigned* seq, float* x, float* y, float* z)
++{
++    std::lock_guard<std::mutex> lock(g_mutex);
++    if (g_acc_seq == *seq)
++        return 0;
++    *seq = g_acc_seq; *x = g_acc[0]; *y = g_acc[1]; *z = g_acc[2];
++    return 1;
++}
++
++extern "C" int sfos_sensors_read_gyroscope(unsigned* seq, float* x, float* y, float* z)
++{
++    std::lock_guard<std::mutex> lock(g_mutex);
++    if (g_gyro_seq == *seq)
++        return 0;
++    *seq = g_gyro_seq; *x = g_gyro[0]; *y = g_gyro[1]; *z = g_gyro[2];
++    return 1;
++}
++
++#endif
+diff --git a/src/states_screens/dialogs/multitouch_settings_dialog.cpp b/src/states_screens/dialogs/multitouch_settings_dialog.cpp
+index 8d1918e..1165925 100644
+--- a/src/states_screens/dialogs/multitouch_settings_dialog.cpp
++++ b/src/states_screens/dialogs/multitouch_settings_dialog.cpp
+@@ -65,8 +65,9 @@ void MultitouchSettingsDialog::beforeAddingWidgets()
+     if (!accelerometer_available)
+     {
+         CheckBoxWidget* accelerometer = getWidget<CheckBoxWidget>("accelerometer");
+-        assert(accelerometer != NULL);
+-        accelerometer->setActive(false);
++        if (accelerometer != NULL)
++            accelerometer->setActive(false);
++        getWidget<CheckBoxWidget>("tilt_throttle")->setActive(false);
+     }
+ 
+     if (!gyroscope_available)
+@@ -121,14 +122,13 @@ GUIEngine::EventPropagation MultitouchSettingsDialog::processEvent(
+         UserConfigParams::m_multitouch_inverted = buttons_inv->getState();
+ 
+         CheckBoxWidget* accelerometer = getWidget<CheckBoxWidget>("accelerometer");
+-        assert(accelerometer != NULL);
+ 
+         CheckBoxWidget* gyroscope = getWidget<CheckBoxWidget>("gyroscope");
+         assert(gyroscope != NULL);
+ 
+         UserConfigParams::m_multitouch_controls = MULTITOUCH_CONTROLS_STEERING_WHEEL;
+ 
+-        if (accelerometer->getState())
++        if (accelerometer != NULL && accelerometer->getState())
+         {
+             UserConfigParams::m_multitouch_controls = MULTITOUCH_CONTROLS_ACCELEROMETER;
+         }
+@@ -141,6 +141,9 @@ GUIEngine::EventPropagation MultitouchSettingsDialog::processEvent(
+         if (UserConfigParams::m_multitouch_controls == MULTITOUCH_CONTROLS_STEERING_WHEEL)
+             UserConfigParams::m_multitouch_auto_acceleration = getWidget<CheckBoxWidget>("auto_acceleration")->getState();
+ 
++        UserConfigParams::m_multitouch_tilt_throttle =
++            getWidget<CheckBoxWidget>("tilt_throttle")->getState();
++
+         MultitouchDevice* touch_device = input_manager->getDeviceManager()->
+                                                         getMultitouchDevice();
+ 
+@@ -167,6 +170,7 @@ GUIEngine::EventPropagation MultitouchSettingsDialog::processEvent(
+         UserConfigParams::m_multitouch_controls.revertToDefaults();
+         UserConfigParams::m_multitouch_scale.revertToDefaults();
+         UserConfigParams::m_multitouch_sensitivity_x.revertToDefaults();
++        UserConfigParams::m_multitouch_tilt_throttle.revertToDefaults();
+     
+         if (StateManager::get()->getGameState() != GUIEngine::INGAME_MENU)
+         {
+@@ -191,9 +195,23 @@ GUIEngine::EventPropagation MultitouchSettingsDialog::processEvent(
+     else if (eventSource == "gyroscope")
+     {
+         CheckBoxWidget* accelerometer = getWidget<CheckBoxWidget>("accelerometer");
+-        assert(accelerometer != NULL);
+-        accelerometer->setState(false);
++        if (accelerometer != NULL)
++            accelerometer->setState(false);
+         getWidget<CheckBoxWidget>("auto_acceleration")->setState(false);
++        // speed by tilting needs tilt steering
++        if (!getWidget<CheckBoxWidget>("gyroscope")->getState())
++            getWidget<CheckBoxWidget>("tilt_throttle")->setState(false);
++    }
++    else if (eventSource == "tilt_throttle")
++    {
++        // Speed by tilting needs tilt steering: select the gyroscope.
++        CheckBoxWidget* gyroscope = getWidget<CheckBoxWidget>("gyroscope");
++        if (getWidget<CheckBoxWidget>("tilt_throttle")->getState() &&
++            gyroscope->isActivated() && !gyroscope->getState())
++        {
++            gyroscope->setState(true);
++            getWidget<CheckBoxWidget>("auto_acceleration")->setState(false);
++        }
+     }
+ 
+     return GUIEngine::EVENT_LET;
+@@ -231,17 +249,24 @@ void MultitouchSettingsDialog::updateValues()
+     buttons_inv->setState(UserConfigParams::m_multitouch_inverted);
+ 
+     CheckBoxWidget* accelerometer = getWidget<CheckBoxWidget>("accelerometer");
+-    assert(accelerometer != NULL);
+-    accelerometer->setState(UserConfigParams::m_multitouch_controls == MULTITOUCH_CONTROLS_ACCELEROMETER);
++    if (accelerometer != NULL)
++        accelerometer->setState(UserConfigParams::m_multitouch_controls == MULTITOUCH_CONTROLS_ACCELEROMETER);
+ 
+     CheckBoxWidget* gyroscope = getWidget<CheckBoxWidget>("gyroscope");
+     assert(gyroscope != NULL);
+-    gyroscope->setState(UserConfigParams::m_multitouch_controls == MULTITOUCH_CONTROLS_GYROSCOPE);
++    // Without an accelerometer row, the old accelerometer steering mode is
++    // shown (and saved) as gyroscope steering.
++    gyroscope->setState(UserConfigParams::m_multitouch_controls == MULTITOUCH_CONTROLS_GYROSCOPE ||
++                        (accelerometer == NULL &&
++                         UserConfigParams::m_multitouch_controls == MULTITOUCH_CONTROLS_ACCELEROMETER));
+ 
+     if (UserConfigParams::m_multitouch_controls == MULTITOUCH_CONTROLS_STEERING_WHEEL)
+         getWidget<CheckBoxWidget>("auto_acceleration")->setState(UserConfigParams::m_multitouch_auto_acceleration);
+     else
+         getWidget<CheckBoxWidget>("auto_acceleration")->setState(false);
++
++    getWidget<CheckBoxWidget>("tilt_throttle")->setState(
++        UserConfigParams::m_multitouch_tilt_throttle);
+ }
+ 
+ // -----------------------------------------------------------------------------
+diff --git a/src/states_screens/dialogs/race_paused_dialog.cpp b/src/states_screens/dialogs/race_paused_dialog.cpp
+index 3cc0052..2e68cec 100644
+--- a/src/states_screens/dialogs/race_paused_dialog.cpp
++++ b/src/states_screens/dialogs/race_paused_dialog.cpp
+@@ -296,6 +296,25 @@ GUIEngine::EventPropagation
+             bool accelerometer_available = irrlicht_device->isAccelerometerAvailable();
+             bool gyroscope_available = irrlicht_device->isGyroscopeAvailable() && accelerometer_available;
+     
++#ifdef SAILFISHOS
++            // Sailfish OS: steering wheel -> gyroscope -> gyroscope with
++            // speed by tilting (accelerometer) -> steering wheel
++            if (m_touch_controls == MULTITOUCH_CONTROLS_GYROSCOPE &&
++                !UserConfigParams::m_multitouch_tilt_throttle)
++            {
++                UserConfigParams::m_multitouch_tilt_throttle = true;
++            }
++            else if (m_touch_controls == MULTITOUCH_CONTROLS_STEERING_WHEEL)
++            {
++                m_touch_controls = MULTITOUCH_CONTROLS_GYROSCOPE;
++                UserConfigParams::m_multitouch_tilt_throttle = false;
++            }
++            else
++            {
++                m_touch_controls = MULTITOUCH_CONTROLS_STEERING_WHEEL;
++                UserConfigParams::m_multitouch_tilt_throttle = false;
++            }
++#else
+             if (m_touch_controls == MULTITOUCH_CONTROLS_STEERING_WHEEL)
+             {
+                 m_touch_controls = MULTITOUCH_CONTROLS_ACCELEROMETER;
+@@ -308,6 +327,7 @@ GUIEngine::EventPropagation
+             {
+                 m_touch_controls = MULTITOUCH_CONTROLS_STEERING_WHEEL;
+             }
++#endif
+             
+             if (m_touch_controls == MULTITOUCH_CONTROLS_ACCELEROMETER && 
+                 !accelerometer_available)
+@@ -617,7 +637,9 @@ void RacePausedDialog::updateTouchDeviceIcon()
+                                                 "android/accelerator_icon.png"));
+         break;
+     case MULTITOUCH_CONTROLS_GYROSCOPE:
+-        widget->setLabel(_("Gyroscope"));
++        widget->setLabel(UserConfigParams::m_multitouch_tilt_throttle ?
++                         _("Gyroscope + Accelerometer") :
++                         _("Gyroscope"));
+         widget->setImage(irr_driver->getTexture(FileManager::GUI_ICON, 
+                                                 "android/gyroscope_icon.png"));
+         break;
+-- 
+2.56.1
+

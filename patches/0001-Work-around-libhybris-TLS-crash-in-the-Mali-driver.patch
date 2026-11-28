@@ -1,0 +1,124 @@
+From 8388d6647cb567c14a11b274d6e38e5b4e50c8de Mon Sep 17 00:00:00 2001
+From: JimKnopfIoT <48170499+JimKnopfIoT@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:18:03 +0100
+Subject: [PATCH 1/3] Work around libhybris TLS crash in the Mali driver
+
+On the Jolla Phone (MediaTek MT6858, Mali-G610) STK crashed with SIGSEGV
+in the driver thread "mali-compiler" right after the GL context was
+created. The driver resolves its TLS descriptors through the libhybris
+bionic linker (linker/q.so), which reads the bionic DTV slot at
+TPIDR_EL0 + 0x10. The driver threads are glibc threads, and with glibc on
+aarch64 that address is the start of the executable's static TLS block.
+STK's first TLS variable was `thread_local int g_thread_id = -1`, so the
+linker dereferenced 0xffffffff.
+
+Add a zero-initialised, never touched thread_local guard block that is
+linked first, and make g_thread_id zero-initialised (stored as id + 1),
+so the executable has no .tdata and the guard sits at TLS offset 0.
+
+LLM assisted development
+---
+ CMakeLists.txt             |  3 ++-
+ src/sailfish_tls_guard.cpp | 29 +++++++++++++++++++++++++++++
+ src/utils/profiler.cpp     | 16 +++++++++-------
+ 3 files changed, 40 insertions(+), 8 deletions(-)
+ create mode 100644 src/sailfish_tls_guard.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ee4ab78..d2d5af5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -622,7 +622,8 @@ else()
+             endforeach()
+         endif()
+     else()
+-        add_executable(supertuxkart ${STK_SOURCES} ${STK_RESOURCES} ${STK_HEADERS})
++        list(REMOVE_ITEM STK_SOURCES src/sailfish_tls_guard.cpp)
++        add_executable(supertuxkart ${PROJECT_SOURCE_DIR}/src/sailfish_tls_guard.cpp ${STK_SOURCES} ${STK_RESOURCES} ${STK_HEADERS})
+     endif()
+     if (NOT WIN32)
+         target_link_libraries(supertuxkart ${PTHREAD_LIBRARY})
+diff --git a/src/sailfish_tls_guard.cpp b/src/sailfish_tls_guard.cpp
+new file mode 100644
+index 0000000..72deef7
+--- /dev/null
++++ b/src/sailfish_tls_guard.cpp
+@@ -0,0 +1,29 @@
++//  SuperTuxKart - Sailfish OS / libhybris TLS guard
++//
++//  On libhybris devices the Android GPU driver (e.g. Mali on the Jolla Phone)
++//  runs its worker threads with glibc's thread pointer, but the bionic linker
++//  (libhybris q.so) resolves their TLS descriptors by reading the bionic DTV
++//  slot at TPIDR_EL0 + 0x10. With glibc on aarch64 that address is the start of
++//  the main executable's static TLS block. If the executable's first TLS
++//  variable is not zero there (STK had `thread_local int g_thread_id = -1`),
++//  the linker dereferences it and the driver thread "mali-compiler" crashes
++//  right after the GL context is created.
++//
++//  This object must be the FIRST TLS object of the executable (it is listed
++//  first in add_executable()) and STK must not have any .tdata (initialised
++//  TLS), because .tdata always precedes .tbss. The block stays zero in every
++//  thread and is never touched by STK; bionic code is free to use it as its
++//  reserved slots.
++
++#if defined(__linux__) && !defined(ANDROID)
++extern "C" {
++__attribute__((used, aligned(16)))
++thread_local unsigned long long stk_hybris_tls_guard[16];
++
++// Referenced so the linker can never drop the guard.
++unsigned long long* stk_hybris_tls_guard_address()
++{
++    return stk_hybris_tls_guard;
++}
++}
++#endif
+diff --git a/src/utils/profiler.cpp b/src/utils/profiler.cpp
+index 2fae603..6abecce 100644
+--- a/src/utils/profiler.cpp
++++ b/src/utils/profiler.cpp
+@@ -104,7 +104,9 @@ Profiler::~Profiler()
+ {
+ }   // ~Profiler
+ 
+-thread_local int g_thread_id = -1;
++// Stored as id + 1 so the variable is zero-initialised (.tbss, no .tdata):
++// see src/sailfish_tls_guard.cpp for why initialised TLS breaks libhybris.
++thread_local int g_thread_id_plus_one = 0;
+ const int MAX_THREADS = 10;
+ //-----------------------------------------------------------------------------
+ /** It is split from the constructor so that it can be avoided allocating
+@@ -115,7 +117,7 @@ void Profiler::init()
+     m_all_threads_data.resize(MAX_THREADS);
+ 
+     // Add this thread to the thread mapping
+-    g_thread_id = 0;
++    g_thread_id_plus_one = 1;
+     m_gpu_times.resize(Q_LAST * m_max_frames);
+ }   // init
+ 
+@@ -147,16 +149,16 @@ void Profiler::reset()
+  *  the mapping, it will assign a new unique id to this thread. */
+ int Profiler::getThreadID()
+ {
+-    if (g_thread_id == -1)
++    if (g_thread_id_plus_one == 0)
+     {
+         if (m_threads_used >= MAX_THREADS)
+         {
+-            g_thread_id = MAX_THREADS - 1;
+-            return g_thread_id;
++            g_thread_id_plus_one = MAX_THREADS;
++            return g_thread_id_plus_one - 1;
+         }
+-        g_thread_id = m_threads_used.fetch_add(1);
++        g_thread_id_plus_one = m_threads_used.fetch_add(1) + 1;
+     }
+-    return g_thread_id;
++    return g_thread_id_plus_one - 1;
+ }   // getThreadID
+ 
+ //-----------------------------------------------------------------------------
+-- 
+2.56.1
+

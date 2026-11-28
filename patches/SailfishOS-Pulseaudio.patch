@@ -1,0 +1,14 @@
+diff -Naur a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp	2025-10-19 21:42:37.000000000 +0200
++++ b/src/main.cpp	2026-01-19 20:08:57.498061193 +0100
+@@ -1974,6 +1974,10 @@
+         NewsManager::get();   // this will create the news manager
+ #endif
+ 
++    // Sailfish OS: enable volume control:
++    setenv("PULSE_PROP_application.name", "SuperTuxKart", 1);
++    setenv("PULSE_PROP_media.role", "x-maemo", 1);
++
+     music_manager = new MusicManager();
+     SFXManager::create();
+     // The order here can be important, e.g. KartPropertiesManager needs
