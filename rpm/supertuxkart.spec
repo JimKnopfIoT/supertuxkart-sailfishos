@@ -21,7 +21,10 @@ Patch1:     SailfishOS-SailJail.patch
 # Sailfish OS port
 Patch2:     0001-Work-around-libhybris-TLS-crash-in-the-Mali-driver.patch
 Patch3:     0002-Create-nested-XDG-data-directories-recursively.patch
-Patch4:     0003-Sailfish-OS-landscape-gyro-steering-and-tilt-speed-c.patch
+Patch4:     0003-Sailfish-OS-gyro-steering-and-tilt-speed-control-via.patch
+# output orientation; can go once SDL handles it (SDL3/sdl2compat)
+Patch5:     0004-Sailfish-OS-landscape-output-on-the-portrait-composi.patch
+Patch6:     0005-Sailfish-OS-first-run-defaults.patch
 Requires:   %{name}-data = %{version}
 Requires:   qt5-qtsensors-plugin-sensorfw
 BuildRequires:  pkgconfig(sdl2)
@@ -75,6 +78,8 @@ Provides:   %{name}-data = %{version}
 %patch2 -p1
 %patch3 -p1
 %patch4 -p1
+%patch5 -p1
+%patch6 -p1
 rm -rf ../stk-assets
 unzip -qq -d ../stk-assets %{SOURCE1}
 

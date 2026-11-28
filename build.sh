@@ -23,7 +23,9 @@ PATCHES=(
     SailfishOS-SailJail.patch
     0001-Work-around-libhybris-TLS-crash-in-the-Mali-driver.patch
     0002-Create-nested-XDG-data-directories-recursively.patch
-    0003-Sailfish-OS-landscape-gyro-steering-and-tilt-speed-c.patch
+    0003-Sailfish-OS-gyro-steering-and-tilt-speed-control-via.patch
+    0004-Sailfish-OS-landscape-output-on-the-portrait-composi.patch
+    0005-Sailfish-OS-first-run-defaults.patch
 )
 
 if [ $# -gt 0 ]; then

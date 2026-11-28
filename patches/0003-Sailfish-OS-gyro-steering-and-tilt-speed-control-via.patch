@@ -1,19 +1,12 @@
-From 503ca58d47fb9374f088253fb04fb21d62359ac2 Mon Sep 17 00:00:00 2001
+From 1d91ad9e2fb2b88d604070e57c1c46565799bd35 Mon Sep 17 00:00:00 2001
 From: JimKnopfIoT <48170499+JimKnopfIoT@users.noreply.github.com>
-Date: Sat, 28 Nov 2026 14:18:03 +0100
-Subject: [PATCH 3/3] Sailfish OS: landscape, gyro steering and tilt speed
- control
+Date: Sat, 28 Nov 2026 19:30:38 +0100
+Subject: [PATCH 3/5] Sailfish OS: gyro steering and tilt speed control via
+ QtSensors
 
-Everything here is enabled by SAILFISHOS (compile definition and CMake
-option).
-
-Landscape: SDL is asked for QtWayland content orientation "landscape",
-so lipstick configures a landscape window and delivers landscape input.
-The GL buffer is resized to landscape and rotated onto the portrait
-output with wl_surface_set_buffer_transform(). If SDL ever reports a
-portrait window, touch and mouse coordinates are rotated instead.
-STK_SFOS_ROTATION=270 selects the other direction, 0 disables it,
-STK_SFOS_TOUCH_DEBUG=1 prints raw touch events.
+Enabled by SAILFISHOS (compile definition and CMake option).
+Independent of the landscape patch; works with any output orientation
+code that yields a landscape game.
 
 Sensors: SDL2 has no sensor backend on Linux. src/sailfish_sensors.cpp
 reads the accelerometer and gyroscope through QtSensors (sensorfw) in a
@@ -23,6 +16,8 @@ connectToBackend() and re-checked when STK asks, so a slow sensorfwd no
 longer hides the gyroscope. The process locale is restored after
 creating the QCoreApplication, otherwise STK writes "0,5" style floats
 into its XML config and reads them back as 0 (no sound).
+Readings are in natural (portrait) device axes like on Android;
+STK_SFOS_ROTATION=270 flips x/y for the upside-down landscape.
 
 Controls: the touch device settings offer "Gyroscope (steering)" and
 "Accelerometer (speed)": tilting forward/backward accelerates/brakes
@@ -32,24 +27,21 @@ cycles steering wheel -> gyroscope -> gyroscope + accelerometer.
 "Auto acceleration" is labelled as a steering wheel option. German
 translations for the new labels are added.
 
-First-run defaults: touch race GUI on, glow, bloom, light shafts and
-512 px shadows on, 60 fps cap to save battery.
+Needs the Sensors Sailjail permission and BuildRequires pkgconfig(Qt5Sensors).
 
 LLM assisted development
 ---
  CMakeLists.txt                                |   5 +
  .../android/multitouch_settings.stkgui        |  12 +-
- data/po/de.po                                 |  13 +
- .../source/Irrlicht/CIrrDeviceSDL.cpp         | 281 ++++++++++++++++++
- lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.h  |   3 +
- .../source/Irrlicht/COGLES2Driver.cpp         |   9 +
- src/config/user_config.hpp                    |  26 +-
- src/input/input_manager.cpp                   |  49 +++
+ data/po/de.po                                 |  13 ++
+ .../source/Irrlicht/CIrrDeviceSDL.cpp         | 101 +++++++++++++
+ src/config/user_config.hpp                    |  14 ++
+ src/input/input_manager.cpp                   |  49 +++++++
  src/input/input_manager.hpp                   |   3 +
- src/sailfish_sensors.cpp                      | 136 +++++++++
- .../dialogs/multitouch_settings_dialog.cpp    |  43 ++-
- .../dialogs/race_paused_dialog.cpp            |  24 +-
- 12 files changed, 582 insertions(+), 22 deletions(-)
+ src/sailfish_sensors.cpp                      | 136 ++++++++++++++++++
+ .../dialogs/multitouch_settings_dialog.cpp    |  43 ++++--
+ .../dialogs/race_paused_dialog.cpp            |  24 +++-
+ 10 files changed, 384 insertions(+), 16 deletions(-)
  create mode 100644 src/sailfish_sensors.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
@@ -127,82 +119,14 @@ index ae3d977..b8eb24d 100644
 +msgid "Auto acceleration (steering wheel)"
 +msgstr "Automatische Beschleunigung (Lenkrad)"
 diff --git a/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.cpp b/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.cpp
-index 9bbeb96..e8a92f4 100644
+index 9bbeb96..90da8f7 100644
 --- a/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.cpp
 +++ b/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.cpp
-@@ -52,6 +52,88 @@ namespace irr
+@@ -52,6 +52,25 @@ namespace irr
  
  } // end namespace irr
  
-+
 +#ifdef SAILFISHOS
-+// ---------------------------------------------------------------------------
-+// Sailfish OS: landscape on a portrait-only compositor.
-+// The GL buffer is rendered in landscape and handed to lipstick with
-+// wl_surface_set_buffer_transform(), lipstick rotates it onto the portrait
-+// output. SDL keeps reporting the portrait window, so sizes and touch/mouse
-+// coordinates are swapped/rotated here. STK_SFOS_ROTATION=0 disables it,
-+// 90 (default) / 270 select the direction.
-+#include <SDL_syswm.h>
-+#include <wayland-client.h>
-+#include <wayland-egl.h>
-+static int g_sfos_rotation = -1;
-+static struct wl_egl_window* g_sfos_egl_window = NULL;
-+static struct wl_surface* g_sfos_surface = NULL;
-+static int sfos_rotation()
-+{
-+	if (g_sfos_rotation < 0)
-+	{
-+		const char* e = getenv("STK_SFOS_ROTATION");
-+		g_sfos_rotation = e ? atoi(e) : 90;
-+		if (g_sfos_rotation != 90 && g_sfos_rotation != 270)
-+			g_sfos_rotation = 0;
-+	}
-+	return g_sfos_rotation;
-+}
-+extern "C" int irr_sfos_landscape()
-+{
-+	return sfos_rotation() != 0 && g_sfos_egl_window != NULL;
-+}
-+// True if SDL reports a portrait window: then input arrives in portrait
-+// coordinates and must be rotated. With the QtWayland content orientation
-+// hint lipstick already configures a landscape window and sends landscape
-+// input, nothing to do then.
-+static bool g_sfos_input_portrait = false;
-+// normalized portrait (tx,ty) -> normalized landscape (lx,ly)
-+static void sfos_map_touch(float tx, float ty, float* lx, float* ly)
-+{
-+	if (!g_sfos_input_portrait)
-+	{
-+		*lx = tx;
-+		*ly = ty;
-+		return;
-+	}
-+	if (sfos_rotation() == 90)
-+	{
-+		*lx = ty;
-+		*ly = 1.0f - tx;
-+	}
-+	else
-+	{
-+		*lx = 1.0f - ty;
-+		*ly = tx;
-+	}
-+}
-+static void sfos_resize_buffer(SDL_Window* window)
-+{
-+	if (!g_sfos_egl_window)
-+		return;
-+	int dw = 0, dh = 0;
-+	SDL_GL_GetDrawableSize(window, &dw, &dh);
-+	if (dw > 0 && dh > 0)
-+	{
-+		// buffer is always landscape, the (portrait) surface is rotated
-+		int lw = dw > dh ? dw : dh;
-+		int lh = dw > dh ? dh : dw;
-+		wl_egl_window_resize(g_sfos_egl_window, lw, lh, 0, 0);
-+	}
-+}
 +extern "C" void sfos_sensors_init();
 +extern "C" int sfos_sensors_has_accelerometer();
 +extern "C" int sfos_sensors_has_gyroscope();
@@ -212,14 +136,19 @@ index 9bbeb96..e8a92f4 100644
 +extern "C" int sfos_sensors_read_gyroscope(unsigned* seq, float* x, float* y, float* z);
 +static const s32 SFOS_SENSOR_INSTANCE = 0x5f05;
 +static unsigned g_sfos_acc_seq = 0, g_sfos_gyro_seq = 0;
-+#else
-+extern "C" int irr_sfos_landscape() { return 0; }
++// Sensor readings are in natural (portrait) device axes like on Android.
++// For the upside-down landscape (STK_SFOS_ROTATION=270) x/y are flipped.
++static float sfos_sensor_sign()
++{
++	const char* e = getenv("STK_SFOS_ROTATION");
++	return (e && atoi(e) == 270) ? -1.0f : 1.0f;
++}
 +#endif
 +
  extern "C" void init_objc(SDL_SysWMinfo* info, float* top, float* bottom, float* left, float* right);
  extern "C" void enable_momentum_scroll();
  extern "C" int handle_app_event(void* userdata, SDL_Event* event);
-@@ -182,12 +264,50 @@ CIrrDeviceSDL::CIrrDeviceSDL(const SIrrlichtCreationParameters& param)
+@@ -182,6 +201,19 @@ CIrrDeviceSDL::CIrrDeviceSDL(const SIrrlichtCreationParameters& param)
  				else if (SDL_SensorGetDeviceType(i) == SDL_SENSOR_GYRO)
  					GyroscopeIndex = i;
  			}
@@ -239,38 +168,7 @@ index 9bbeb96..e8a92f4 100644
  #endif
  		}
  		else
- 			return;
- 	}
- 
-+#ifdef SAILFISHOS
-+	if (Window && sfos_rotation() != 0 &&
-+		(CreationParams.DriverType == video::EDT_OGLES2 ||
-+		 CreationParams.DriverType == video::EDT_OPENGL))
-+	{
-+		SDL_SysWMinfo wm;
-+		SDL_VERSION(&wm.version);
-+		if (SDL_GetWindowWMInfo(Window, &wm) && wm.subsystem == SDL_SYSWM_WAYLAND &&
-+			wm.info.wl.surface && wm.info.wl.egl_window)
-+		{
-+			g_sfos_surface = wm.info.wl.surface;
-+			g_sfos_egl_window = wm.info.wl.egl_window;
-+			wl_surface_set_buffer_transform(g_sfos_surface,
-+				sfos_rotation() == 90 ? WL_OUTPUT_TRANSFORM_90 : WL_OUTPUT_TRANSFORM_270);
-+			sfos_resize_buffer(Window);
-+			int ww = 0, wh = 0;
-+			SDL_GetWindowSize(Window, &ww, &wh);
-+			g_sfos_input_portrait = wh > ww;
-+			Width = ww > wh ? ww : wh;
-+			Height = ww > wh ? wh : ww;
-+			CreationParams.WindowSize = core::dimension2d<u32>(Width, Height);
-+			os::Printer::log("Sailfish OS: landscape via wl_surface buffer transform", ELL_INFORMATION);
-+		}
-+	}
-+#endif
- 	// create cursor control
- 	CursorControl = new CCursorControl(this);
- 
-@@ -245,6 +365,14 @@ CIrrDeviceSDL::~CIrrDeviceSDL()
+@@ -245,6 +277,14 @@ CIrrDeviceSDL::~CIrrDeviceSDL()
  
  bool CIrrDeviceSDL::activateAccelerometer(float updateInterval)
  {
@@ -285,7 +183,7 @@ index 9bbeb96..e8a92f4 100644
  #if SDL_VERSION_ATLEAST(2, 0, 9)
  	if (AccelerometerInstance == -1 && AccelerometerIndex != -1)
  	{
-@@ -259,6 +387,14 @@ bool CIrrDeviceSDL::activateAccelerometer(float updateInterval)
+@@ -259,6 +299,14 @@ bool CIrrDeviceSDL::activateAccelerometer(float updateInterval)
  
  bool CIrrDeviceSDL::deactivateAccelerometer()
  {
@@ -300,7 +198,7 @@ index 9bbeb96..e8a92f4 100644
  #if SDL_VERSION_ATLEAST(2, 0, 9)
  	if (AccelerometerInstance == -1)
  		return false;
-@@ -280,12 +416,25 @@ bool CIrrDeviceSDL::isAccelerometerActive()
+@@ -280,12 +328,25 @@ bool CIrrDeviceSDL::isAccelerometerActive()
  
  bool CIrrDeviceSDL::isAccelerometerAvailable()
  {
@@ -326,7 +224,7 @@ index 9bbeb96..e8a92f4 100644
  #if SDL_VERSION_ATLEAST(2, 0, 9)
  	if (GyroscopeInstance == -1 && GyroscopeIndex != -1)
  	{
-@@ -300,6 +449,14 @@ bool CIrrDeviceSDL::activateGyroscope(float updateInterval)
+@@ -300,6 +361,14 @@ bool CIrrDeviceSDL::activateGyroscope(float updateInterval)
  
  bool CIrrDeviceSDL::deactivateGyroscope()
  {
@@ -341,7 +239,7 @@ index 9bbeb96..e8a92f4 100644
  #if SDL_VERSION_ATLEAST(2, 0, 9)
  	if (GyroscopeInstance == -1)
  		return false;
-@@ -321,6 +478,11 @@ bool CIrrDeviceSDL::isGyroscopeActive()
+@@ -321,6 +390,11 @@ bool CIrrDeviceSDL::isGyroscopeActive()
  
  bool CIrrDeviceSDL::isGyroscopeAvailable()
  {
@@ -353,37 +251,13 @@ index 9bbeb96..e8a92f4 100644
  	return GyroscopeIndex != -1;
  }
  
-@@ -423,6 +585,21 @@ bool CIrrDeviceSDL::createWindow()
- 		}
- 	}
- 
-+#ifdef SAILFISHOS
-+	if (sfos_rotation() != 0)
-+	{
-+		SDL_SetHint(SDL_HINT_QTWAYLAND_CONTENT_ORIENTATION,
-+			sfos_rotation() == 90 ? "landscape" : "inverted-landscape");
-+		// The SDL window must stay portrait (that is what lipstick shows),
-+		// only the GL buffer is landscape.
-+		SDL_DisplayMode dm;
-+		if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0)
-+		{
-+			CreationParams.WindowSize.Width = dm.w < dm.h ? dm.w : dm.h;
-+			CreationParams.WindowSize.Height = dm.w < dm.h ? dm.h : dm.w;
-+		}
-+	}
-+#endif
- 	u32 flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
- #if !defined(ANDROID) && !defined(__SWITCH__)
- 	if (CreationParams.DriverType == video::EDT_OPENGL ||
-@@ -745,8 +922,52 @@ bool CIrrDeviceSDL::run()
+@@ -745,6 +819,33 @@ bool CIrrDeviceSDL::run()
  	SEvent irrevent;
  	SDL_Event SDL_event;
  
 +#ifdef SAILFISHOS
 +	{
-+		// Readings are in natural (portrait) device axes like on Android;
-+		// for the 270 degree landscape the device is upside down.
-+		const float sign = sfos_rotation() == 270 ? -1.0f : 1.0f;
++		const float sign = sfos_sensor_sign();
 +		float x, y, z;
 +		if (AccelerometerInstance == SFOS_SENSOR_INSTANCE &&
 +			sfos_sensors_read_accelerometer(&g_sfos_acc_seq, &x, &y, &z))
@@ -410,169 +284,9 @@ index 9bbeb96..e8a92f4 100644
 +
  	while ( !Close && SDL_PollEvent( &SDL_event ) )
  	{
-+#ifdef SAILFISHOS
-+		if (getenv("STK_SFOS_TOUCH_DEBUG") &&
-+			(SDL_event.type == SDL_FINGERDOWN || SDL_event.type == SDL_MOUSEBUTTONDOWN))
-+		{
-+			int ww = 0, wh = 0;
-+			SDL_GetWindowSize(Window, &ww, &wh);
-+			if (SDL_event.type == SDL_FINGERDOWN)
-+				fprintf(stderr, "SFOS ev finger %.3f %.3f win %dx%d screen %ux%u\n",
-+					SDL_event.tfinger.x, SDL_event.tfinger.y, ww, wh,
-+					getRealScreenSize().Width, getRealScreenSize().Height);
-+			else
-+				fprintf(stderr, "SFOS ev mouse %d %d which %u win %dx%d\n",
-+					SDL_event.button.x, SDL_event.button.y, SDL_event.button.which, ww, wh);
-+		}
-+#endif
  		switch ( SDL_event.type )
- 		{
- #if defined(MOBILE_STK) && !defined(IOS_STK)
-@@ -817,6 +1038,23 @@ bool CIrrDeviceSDL::run()
- 				removeTouchId(SDL_event.tfinger.fingerId);
- 			irrevent.TouchInput.X = SDL_event.tfinger.x * getRealScreenSize().Width;
- 			irrevent.TouchInput.Y = SDL_event.tfinger.y * getRealScreenSize().Height;
-+#ifdef SAILFISHOS
-+			if (irr_sfos_landscape())
-+			{
-+				float lx, ly;
-+				sfos_map_touch(SDL_event.tfinger.x, SDL_event.tfinger.y, &lx, &ly);
-+				irrevent.TouchInput.X = lx * getRealScreenSize().Width;
-+				irrevent.TouchInput.Y = ly * getRealScreenSize().Height;
-+				if (SDL_event.type == SDL_FINGERDOWN && getenv("STK_SFOS_TOUCH_DEBUG"))
-+				{
-+					char buf[160];
-+					snprintf(buf, sizeof(buf), "SFOS touch raw %.3f %.3f -> %d %d",
-+						SDL_event.tfinger.x, SDL_event.tfinger.y,
-+						irrevent.TouchInput.X, irrevent.TouchInput.Y);
-+					fprintf(stderr, "%s\n", buf);
-+				}
-+			}
-+#endif
- 			postEventFromUser(irrevent);
- 			break;
- 
-@@ -843,6 +1081,12 @@ bool CIrrDeviceSDL::run()
- 			irrevent.MouseInput.Event = irr::EMIE_MOUSE_MOVED;
- 			MouseX = irrevent.MouseInput.X = SDL_event.motion.x * getNativeScaleX();
- 			MouseY = irrevent.MouseInput.Y = SDL_event.motion.y * getNativeScaleY();
-+#ifdef SAILFISHOS
-+			if (irr_sfos_landscape())
-+				sfosMapMouse(SDL_event.motion.x, SDL_event.motion.y,
-+					&irrevent.MouseInput.X, &irrevent.MouseInput.Y),
-+				MouseX = irrevent.MouseInput.X, MouseY = irrevent.MouseInput.Y;
-+#endif
- 			irrevent.MouseInput.ButtonStates = MouseButtonStates;
- 
- 			postEventFromUser(irrevent);
-@@ -854,6 +1098,11 @@ bool CIrrDeviceSDL::run()
- 			irrevent.EventType = irr::EET_MOUSE_INPUT_EVENT;
- 			irrevent.MouseInput.X = SDL_event.button.x * getNativeScaleX();
- 			irrevent.MouseInput.Y = SDL_event.button.y * getNativeScaleY();
-+#ifdef SAILFISHOS
-+			if (irr_sfos_landscape())
-+				sfosMapMouse(SDL_event.button.x, SDL_event.button.y,
-+					&irrevent.MouseInput.X, &irrevent.MouseInput.Y);
-+#endif
- 
- 			irrevent.MouseInput.Event = irr::EMIE_MOUSE_MOVED;
- 
-@@ -1030,6 +1279,19 @@ bool CIrrDeviceSDL::run()
- 
- void CIrrDeviceSDL::handleNewSize(u32 width, u32 height)
- {
-+#ifdef SAILFISHOS
-+	if (irr_sfos_landscape())
-+	{
-+		g_sfos_input_portrait = height > width;
-+		if (height > width)
-+		{
-+			u32 t = width;
-+			width = height;
-+			height = t;
-+		}
-+		sfos_resize_buffer(Window);
-+	}
-+#endif
- 	if (width != Width || height != Height)
- 	{
- 		Width = width;
-@@ -1115,6 +1377,12 @@ video::IVideoModeList* CIrrDeviceSDL::getVideoModeList()
- 		SDL_DisplayMode mode = { SDL_PIXELFORMAT_UNKNOWN, 0, 0, 0, 0 };
- 		if (SDL_GetDesktopDisplayMode(0, &mode) == 0)
- 		{
-+#ifdef SAILFISHOS
-+			if (sfos_rotation() != 0 && mode.h > mode.w)
-+			{
-+				int t = mode.w; mode.w = mode.h; mode.h = t;
-+			}
-+#endif
- 			VideoModeList.setDesktop(SDL_BITSPERPIXEL(mode.format),
- 				core::dimension2d<u32>(mode.w, mode.h));
- 		}
-@@ -1672,6 +1940,19 @@ void CIrrDeviceSDL::createGUIAndVulkanScene()
- }
- 
- 
-+#ifdef SAILFISHOS
-+void CIrrDeviceSDL::sfosMapMouse(s32 x, s32 y, s32* ox, s32* oy) const
-+{
-+	int ww = 1, wh = 1;
-+	SDL_GetWindowSize(Window, &ww, &wh);
-+	float lx, ly;
-+	sfos_map_touch((float)x / (float)ww, (float)y / (float)wh, &lx, &ly);
-+	*ox = (s32)(lx * getRealScreenSize().Width);
-+	*oy = (s32)(ly * getRealScreenSize().Height);
-+}
-+#endif
-+
-+
- const core::dimension2du& CIrrDeviceSDL::getRealScreenSize() const
- {
- 	static core::dimension2du ss;
-diff --git a/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.h b/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.h
-index c773561..c566870 100644
---- a/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.h
-+++ b/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.h
-@@ -113,6 +113,9 @@ class MoltenVK;
- 		}
- 
- 		SDL_Window* getWindow() const { return Window; }
-+#ifdef SAILFISHOS
-+		void sfosMapMouse(s32 x, s32 y, s32* ox, s32* oy) const;
-+#endif
- 
- #ifdef IOS_STK
- 		const SDL_SysWMinfo& getWMInfo() const { return Info; }
-diff --git a/lib/irrlicht/source/Irrlicht/COGLES2Driver.cpp b/lib/irrlicht/source/Irrlicht/COGLES2Driver.cpp
-index 2b81c55..55d9a14 100644
---- a/lib/irrlicht/source/Irrlicht/COGLES2Driver.cpp
-+++ b/lib/irrlicht/source/Irrlicht/COGLES2Driver.cpp
-@@ -10,6 +10,7 @@
- #include "CNullDriver.h"
- 
- #ifdef _IRR_COMPILE_WITH_OGLES2_
-+extern "C" int irr_sfos_landscape();
- 
- #include "COGLES2Texture.h"
- #include "COGLES2MaterialRenderer.h"
-@@ -2225,6 +2226,14 @@ namespace video
- 		int real_width = Params.WindowSize.Width;
- 		int real_height = Params.WindowSize.Height;
- 		SDL_GL_GetDrawableSize(Params.m_sdl_window, &real_width, &real_height);
-+#ifdef SAILFISHOS
-+		if (irr_sfos_landscape() && real_height > real_width)
-+		{
-+			int t = real_width;
-+			real_width = real_height;
-+			real_height = t;
-+		}
-+#endif
- 		core::dimension2du s(real_width, real_height);
- 		CNullDriver::OnResize(s);
- 		BridgeCalls->setViewport(core::rect<s32>(0, 0, s.Width, s.Height));
 diff --git a/src/config/user_config.hpp b/src/config/user_config.hpp
-index 4495c67..f46e124 100644
+index 4495c67..c956c83 100644
 --- a/src/config/user_config.hpp
 +++ b/src/config/user_config.hpp
 @@ -20,6 +20,14 @@
@@ -590,15 +304,6 @@ index 4495c67..f46e124 100644
  /* The following config versions are currently used:
     0: the 0.2 release config file, without config-version number
        (so that defaults to 0)
-@@ -540,7 +548,7 @@ namespace UserConfigParams
-             "Enable multitouch support: 0 = disabled, 1 = if available, 2 = enabled") );
- 
-     PARAM_PREFIX BoolUserConfigParam         m_multitouch_draw_gui
--            PARAM_DEFAULT( BoolUserConfigParam(false, "multitouch_draw_gui",
-+            PARAM_DEFAULT( BoolUserConfigParam(SFOS_DEFAULT(true, false), "multitouch_draw_gui",
-             &m_multitouch_group,
-             "Enable multitouch race GUI"));
- 
 @@ -549,6 +557,12 @@ namespace UserConfigParams
              &m_multitouch_group,
              "Draw steering wheel on right side.") );
@@ -612,41 +317,6 @@ index 4495c67..f46e124 100644
      PARAM_PREFIX BoolUserConfigParam         m_multitouch_auto_acceleration
              PARAM_DEFAULT( BoolUserConfigParam(false, "multitouch_auto_acceleration",
              &m_multitouch_group,
-@@ -658,7 +672,7 @@ namespace UserConfigParams
-             PARAM_DEFAULT(  BoolUserConfigParam(false, "show_speedrun_timer",
-                             &m_video_group, "Display the speedrun timer") );
-     PARAM_PREFIX IntUserConfigParam         m_max_fps
--            PARAM_DEFAULT(  IntUserConfigParam(120, "max_fps",
-+            PARAM_DEFAULT(  IntUserConfigParam(SFOS_DEFAULT(60, 120), "max_fps",
-                        &m_video_group, "Maximum fps, should be at least 60") );
-     PARAM_PREFIX BoolUserConfigParam        m_force_legacy_device
-         PARAM_DEFAULT(BoolUserConfigParam(false, "force_legacy_device",
-@@ -679,13 +693,13 @@ namespace UserConfigParams
-         &m_video_group, "Enable high definition textures. Bit flag: "
-                         "bit 0 = enabled/disabled; bit 1 = set by user/set as default"));
-     PARAM_PREFIX BoolUserConfigParam        m_glow
--        PARAM_DEFAULT(BoolUserConfigParam(false, "enable_glow",
-+        PARAM_DEFAULT(BoolUserConfigParam(SFOS_DEFAULT(true, false), "enable_glow",
-         &m_video_group, "Enable Glow"));
-     PARAM_PREFIX BoolUserConfigParam        m_bloom
--        PARAM_DEFAULT(BoolUserConfigParam(false, "enable_bloom",
-+        PARAM_DEFAULT(BoolUserConfigParam(SFOS_DEFAULT(true, false), "enable_bloom",
-         &m_video_group, "Enable Bloom"));
-     PARAM_PREFIX BoolUserConfigParam        m_light_shaft
--        PARAM_DEFAULT(BoolUserConfigParam(false, "enable_light_shaft",
-+        PARAM_DEFAULT(BoolUserConfigParam(SFOS_DEFAULT(true, false), "enable_light_shaft",
-         &m_video_group, "Enable Light Shafts"));
-     PARAM_PREFIX BoolUserConfigParam        m_dynamic_lights
-         PARAM_DEFAULT(BoolUserConfigParam(true, "enable_dynamic_lights",
-@@ -1006,7 +1020,7 @@ namespace UserConfigParams
-                            "light_scatter", &m_graphics_quality,
-                            "Enable light scattering shaders") );
-     PARAM_PREFIX IntUserConfigParam          m_shadows_resolution
--            PARAM_DEFAULT( IntUserConfigParam(0,
-+            PARAM_DEFAULT( IntUserConfigParam(SFOS_DEFAULT(512, 0),
-                            "shadows_resolution", &m_graphics_quality,
-                            "Shadow resolution (0 = disabled") );
-     PARAM_PREFIX BoolUserConfigParam          m_pcss
 diff --git a/src/input/input_manager.cpp b/src/input/input_manager.cpp
 index 99cff96..c1d1bde 100644
 --- a/src/input/input_manager.cpp

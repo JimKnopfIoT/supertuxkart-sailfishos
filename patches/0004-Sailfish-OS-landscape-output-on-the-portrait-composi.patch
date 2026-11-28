@@ -1,0 +1,334 @@
+From e8807375af4f96620a305551d69bb41f791c1b2b Mon Sep 17 00:00:00 2001
+From: JimKnopfIoT <48170499+JimKnopfIoT@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 19:30:52 +0100
+Subject: [PATCH 4/5] Sailfish OS: landscape output on the portrait compositor
+
+Enabled by SAILFISHOS. Independent of the sensor patch; meant to be
+dropped once SDL (e.g. SDL3 via sdl2compat) handles output orientation.
+
+SDL is asked for QtWayland content orientation "landscape", so lipstick
+configures a landscape window and delivers landscape input. The GL
+buffer is resized to landscape and rotated onto the portrait output
+with wl_surface_set_buffer_transform(). If SDL ever reports a portrait
+window, touch and mouse coordinates are rotated instead.
+STK_SFOS_ROTATION=270 selects the other direction, 0 disables it,
+STK_SFOS_TOUCH_DEBUG=1 prints raw touch events.
+
+LLM assisted development
+---
+ .../source/Irrlicht/CIrrDeviceSDL.cpp         | 185 ++++++++++++++++++
+ lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.h  |   3 +
+ .../source/Irrlicht/COGLES2Driver.cpp         |   9 +
+ 3 files changed, 197 insertions(+)
+
+diff --git a/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.cpp b/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.cpp
+index 90da8f7..568027c 100644
+--- a/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.cpp
++++ b/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.cpp
+@@ -52,7 +52,75 @@ namespace irr
+ 
+ } // end namespace irr
+ 
++
+ #ifdef SAILFISHOS
++// ---------------------------------------------------------------------------
++// Sailfish OS: landscape on a portrait-only compositor.
++// The GL buffer is rendered in landscape and handed to lipstick with
++// wl_surface_set_buffer_transform(), lipstick rotates it onto the portrait
++// output. SDL keeps reporting the portrait window, so sizes and touch/mouse
++// coordinates are swapped/rotated here. STK_SFOS_ROTATION=0 disables it,
++// 90 (default) / 270 select the direction.
++#include <SDL_syswm.h>
++#include <wayland-client.h>
++#include <wayland-egl.h>
++static int g_sfos_rotation = -1;
++static struct wl_egl_window* g_sfos_egl_window = NULL;
++static struct wl_surface* g_sfos_surface = NULL;
++static int sfos_rotation()
++{
++	if (g_sfos_rotation < 0)
++	{
++		const char* e = getenv("STK_SFOS_ROTATION");
++		g_sfos_rotation = e ? atoi(e) : 90;
++		if (g_sfos_rotation != 90 && g_sfos_rotation != 270)
++			g_sfos_rotation = 0;
++	}
++	return g_sfos_rotation;
++}
++extern "C" int irr_sfos_landscape()
++{
++	return sfos_rotation() != 0 && g_sfos_egl_window != NULL;
++}
++// True if SDL reports a portrait window: then input arrives in portrait
++// coordinates and must be rotated. With the QtWayland content orientation
++// hint lipstick already configures a landscape window and sends landscape
++// input, nothing to do then.
++static bool g_sfos_input_portrait = false;
++// normalized portrait (tx,ty) -> normalized landscape (lx,ly)
++static void sfos_map_touch(float tx, float ty, float* lx, float* ly)
++{
++	if (!g_sfos_input_portrait)
++	{
++		*lx = tx;
++		*ly = ty;
++		return;
++	}
++	if (sfos_rotation() == 90)
++	{
++		*lx = ty;
++		*ly = 1.0f - tx;
++	}
++	else
++	{
++		*lx = 1.0f - ty;
++		*ly = tx;
++	}
++}
++static void sfos_resize_buffer(SDL_Window* window)
++{
++	if (!g_sfos_egl_window)
++		return;
++	int dw = 0, dh = 0;
++	SDL_GL_GetDrawableSize(window, &dw, &dh);
++	if (dw > 0 && dh > 0)
++	{
++		// buffer is always landscape, the (portrait) surface is rotated
++		int lw = dw > dh ? dw : dh;
++		int lh = dw > dh ? dh : dw;
++		wl_egl_window_resize(g_sfos_egl_window, lw, lh, 0, 0);
++	}
++}
+ extern "C" void sfos_sensors_init();
+ extern "C" int sfos_sensors_has_accelerometer();
+ extern "C" int sfos_sensors_has_gyroscope();
+@@ -69,6 +137,8 @@ static float sfos_sensor_sign()
+ 	const char* e = getenv("STK_SFOS_ROTATION");
+ 	return (e && atoi(e) == 270) ? -1.0f : 1.0f;
+ }
++#else
++extern "C" int irr_sfos_landscape() { return 0; }
+ #endif
+ 
+ extern "C" void init_objc(SDL_SysWMinfo* info, float* top, float* bottom, float* left, float* right);
+@@ -220,6 +290,31 @@ CIrrDeviceSDL::CIrrDeviceSDL(const SIrrlichtCreationParameters& param)
+ 			return;
+ 	}
+ 
++#ifdef SAILFISHOS
++	if (Window && sfos_rotation() != 0 &&
++		(CreationParams.DriverType == video::EDT_OGLES2 ||
++		 CreationParams.DriverType == video::EDT_OPENGL))
++	{
++		SDL_SysWMinfo wm;
++		SDL_VERSION(&wm.version);
++		if (SDL_GetWindowWMInfo(Window, &wm) && wm.subsystem == SDL_SYSWM_WAYLAND &&
++			wm.info.wl.surface && wm.info.wl.egl_window)
++		{
++			g_sfos_surface = wm.info.wl.surface;
++			g_sfos_egl_window = wm.info.wl.egl_window;
++			wl_surface_set_buffer_transform(g_sfos_surface,
++				sfos_rotation() == 90 ? WL_OUTPUT_TRANSFORM_90 : WL_OUTPUT_TRANSFORM_270);
++			sfos_resize_buffer(Window);
++			int ww = 0, wh = 0;
++			SDL_GetWindowSize(Window, &ww, &wh);
++			g_sfos_input_portrait = wh > ww;
++			Width = ww > wh ? ww : wh;
++			Height = ww > wh ? wh : ww;
++			CreationParams.WindowSize = core::dimension2d<u32>(Width, Height);
++			os::Printer::log("Sailfish OS: landscape via wl_surface buffer transform", ELL_INFORMATION);
++		}
++	}
++#endif
+ 	// create cursor control
+ 	CursorControl = new CCursorControl(this);
+ 
+@@ -497,6 +592,21 @@ bool CIrrDeviceSDL::createWindow()
+ 		}
+ 	}
+ 
++#ifdef SAILFISHOS
++	if (sfos_rotation() != 0)
++	{
++		SDL_SetHint(SDL_HINT_QTWAYLAND_CONTENT_ORIENTATION,
++			sfos_rotation() == 90 ? "landscape" : "inverted-landscape");
++		// The SDL window must stay portrait (that is what lipstick shows),
++		// only the GL buffer is landscape.
++		SDL_DisplayMode dm;
++		if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0)
++		{
++			CreationParams.WindowSize.Width = dm.w < dm.h ? dm.w : dm.h;
++			CreationParams.WindowSize.Height = dm.w < dm.h ? dm.h : dm.w;
++		}
++	}
++#endif
+ 	u32 flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
+ #if !defined(ANDROID) && !defined(__SWITCH__)
+ 	if (CreationParams.DriverType == video::EDT_OPENGL ||
+@@ -848,6 +958,21 @@ bool CIrrDeviceSDL::run()
+ 
+ 	while ( !Close && SDL_PollEvent( &SDL_event ) )
+ 	{
++#ifdef SAILFISHOS
++		if (getenv("STK_SFOS_TOUCH_DEBUG") &&
++			(SDL_event.type == SDL_FINGERDOWN || SDL_event.type == SDL_MOUSEBUTTONDOWN))
++		{
++			int ww = 0, wh = 0;
++			SDL_GetWindowSize(Window, &ww, &wh);
++			if (SDL_event.type == SDL_FINGERDOWN)
++				fprintf(stderr, "SFOS ev finger %.3f %.3f win %dx%d screen %ux%u\n",
++					SDL_event.tfinger.x, SDL_event.tfinger.y, ww, wh,
++					getRealScreenSize().Width, getRealScreenSize().Height);
++			else
++				fprintf(stderr, "SFOS ev mouse %d %d which %u win %dx%d\n",
++					SDL_event.button.x, SDL_event.button.y, SDL_event.button.which, ww, wh);
++		}
++#endif
+ 		switch ( SDL_event.type )
+ 		{
+ #if defined(MOBILE_STK) && !defined(IOS_STK)
+@@ -918,6 +1043,23 @@ bool CIrrDeviceSDL::run()
+ 				removeTouchId(SDL_event.tfinger.fingerId);
+ 			irrevent.TouchInput.X = SDL_event.tfinger.x * getRealScreenSize().Width;
+ 			irrevent.TouchInput.Y = SDL_event.tfinger.y * getRealScreenSize().Height;
++#ifdef SAILFISHOS
++			if (irr_sfos_landscape())
++			{
++				float lx, ly;
++				sfos_map_touch(SDL_event.tfinger.x, SDL_event.tfinger.y, &lx, &ly);
++				irrevent.TouchInput.X = lx * getRealScreenSize().Width;
++				irrevent.TouchInput.Y = ly * getRealScreenSize().Height;
++				if (SDL_event.type == SDL_FINGERDOWN && getenv("STK_SFOS_TOUCH_DEBUG"))
++				{
++					char buf[160];
++					snprintf(buf, sizeof(buf), "SFOS touch raw %.3f %.3f -> %d %d",
++						SDL_event.tfinger.x, SDL_event.tfinger.y,
++						irrevent.TouchInput.X, irrevent.TouchInput.Y);
++					fprintf(stderr, "%s\n", buf);
++				}
++			}
++#endif
+ 			postEventFromUser(irrevent);
+ 			break;
+ 
+@@ -944,6 +1086,12 @@ bool CIrrDeviceSDL::run()
+ 			irrevent.MouseInput.Event = irr::EMIE_MOUSE_MOVED;
+ 			MouseX = irrevent.MouseInput.X = SDL_event.motion.x * getNativeScaleX();
+ 			MouseY = irrevent.MouseInput.Y = SDL_event.motion.y * getNativeScaleY();
++#ifdef SAILFISHOS
++			if (irr_sfos_landscape())
++				sfosMapMouse(SDL_event.motion.x, SDL_event.motion.y,
++					&irrevent.MouseInput.X, &irrevent.MouseInput.Y),
++				MouseX = irrevent.MouseInput.X, MouseY = irrevent.MouseInput.Y;
++#endif
+ 			irrevent.MouseInput.ButtonStates = MouseButtonStates;
+ 
+ 			postEventFromUser(irrevent);
+@@ -955,6 +1103,11 @@ bool CIrrDeviceSDL::run()
+ 			irrevent.EventType = irr::EET_MOUSE_INPUT_EVENT;
+ 			irrevent.MouseInput.X = SDL_event.button.x * getNativeScaleX();
+ 			irrevent.MouseInput.Y = SDL_event.button.y * getNativeScaleY();
++#ifdef SAILFISHOS
++			if (irr_sfos_landscape())
++				sfosMapMouse(SDL_event.button.x, SDL_event.button.y,
++					&irrevent.MouseInput.X, &irrevent.MouseInput.Y);
++#endif
+ 
+ 			irrevent.MouseInput.Event = irr::EMIE_MOUSE_MOVED;
+ 
+@@ -1131,6 +1284,19 @@ bool CIrrDeviceSDL::run()
+ 
+ void CIrrDeviceSDL::handleNewSize(u32 width, u32 height)
+ {
++#ifdef SAILFISHOS
++	if (irr_sfos_landscape())
++	{
++		g_sfos_input_portrait = height > width;
++		if (height > width)
++		{
++			u32 t = width;
++			width = height;
++			height = t;
++		}
++		sfos_resize_buffer(Window);
++	}
++#endif
+ 	if (width != Width || height != Height)
+ 	{
+ 		Width = width;
+@@ -1216,6 +1382,12 @@ video::IVideoModeList* CIrrDeviceSDL::getVideoModeList()
+ 		SDL_DisplayMode mode = { SDL_PIXELFORMAT_UNKNOWN, 0, 0, 0, 0 };
+ 		if (SDL_GetDesktopDisplayMode(0, &mode) == 0)
+ 		{
++#ifdef SAILFISHOS
++			if (sfos_rotation() != 0 && mode.h > mode.w)
++			{
++				int t = mode.w; mode.w = mode.h; mode.h = t;
++			}
++#endif
+ 			VideoModeList.setDesktop(SDL_BITSPERPIXEL(mode.format),
+ 				core::dimension2d<u32>(mode.w, mode.h));
+ 		}
+@@ -1773,6 +1945,19 @@ void CIrrDeviceSDL::createGUIAndVulkanScene()
+ }
+ 
+ 
++#ifdef SAILFISHOS
++void CIrrDeviceSDL::sfosMapMouse(s32 x, s32 y, s32* ox, s32* oy) const
++{
++	int ww = 1, wh = 1;
++	SDL_GetWindowSize(Window, &ww, &wh);
++	float lx, ly;
++	sfos_map_touch((float)x / (float)ww, (float)y / (float)wh, &lx, &ly);
++	*ox = (s32)(lx * getRealScreenSize().Width);
++	*oy = (s32)(ly * getRealScreenSize().Height);
++}
++#endif
++
++
+ const core::dimension2du& CIrrDeviceSDL::getRealScreenSize() const
+ {
+ 	static core::dimension2du ss;
+diff --git a/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.h b/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.h
+index c773561..c566870 100644
+--- a/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.h
++++ b/lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.h
+@@ -113,6 +113,9 @@ class MoltenVK;
+ 		}
+ 
+ 		SDL_Window* getWindow() const { return Window; }
++#ifdef SAILFISHOS
++		void sfosMapMouse(s32 x, s32 y, s32* ox, s32* oy) const;
++#endif
+ 
+ #ifdef IOS_STK
+ 		const SDL_SysWMinfo& getWMInfo() const { return Info; }
+diff --git a/lib/irrlicht/source/Irrlicht/COGLES2Driver.cpp b/lib/irrlicht/source/Irrlicht/COGLES2Driver.cpp
+index 2b81c55..55d9a14 100644
+--- a/lib/irrlicht/source/Irrlicht/COGLES2Driver.cpp
++++ b/lib/irrlicht/source/Irrlicht/COGLES2Driver.cpp
+@@ -10,6 +10,7 @@
+ #include "CNullDriver.h"
+ 
+ #ifdef _IRR_COMPILE_WITH_OGLES2_
++extern "C" int irr_sfos_landscape();
+ 
+ #include "COGLES2Texture.h"
+ #include "COGLES2MaterialRenderer.h"
+@@ -2225,6 +2226,14 @@ namespace video
+ 		int real_width = Params.WindowSize.Width;
+ 		int real_height = Params.WindowSize.Height;
+ 		SDL_GL_GetDrawableSize(Params.m_sdl_window, &real_width, &real_height);
++#ifdef SAILFISHOS
++		if (irr_sfos_landscape() && real_height > real_width)
++		{
++			int t = real_width;
++			real_width = real_height;
++			real_height = t;
++		}
++#endif
+ 		core::dimension2du s(real_width, real_height);
+ 		CNullDriver::OnResize(s);
+ 		BridgeCalls->setViewport(core::rect<s32>(0, 0, s.Width, s.Height));
+-- 
+2.56.1
+

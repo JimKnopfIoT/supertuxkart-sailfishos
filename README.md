@@ -1,5 +1,21 @@
 # SuperTuxKart for Sailfish OS
 
+> **Branch `split-patches`:** same code as `main` / release 1.5-1, with the old
+> patch 0003 split into three, so the output rotation can be dropped on its own
+> once SDL handles it (e.g. SDL3 via sdl2compat):
+>
+> | Patch | Content |
+> |---|---|
+> | `0003` | Gyro steering and tilt speed control (QtSensors) |
+> | `0004` | Landscape output (QtWayland content orientation + buffer transform) |
+> | `0005` | First-run defaults (touch GUI, effects, 60 fps cap) |
+>
+> 0003 and 0005 do not need 0004: without it they apply with `--fuzz=0` and build.
+> 0004 is stacked on 0003. The sensor code expects a landscape game in natural
+> (portrait) device axes, like on Android; `STK_SFOS_ROTATION=270` flips them for
+> the upside-down landscape. The applied result is identical to `main` except
+> for that small helper. No new release was built from this branch.
+
 [SuperTuxKart](https://supertuxkart.net) 1.5 packaged for Sailfish OS (aarch64),
 playable in landscape with touch and tilt controls.
 
@@ -91,7 +107,7 @@ The real fix belongs into libhybris; any SDL/GLES program with initialised
 
 ## Landscape
 
-Lipstick only shows portrait windows. The patch sets SDL's QtWayland content
+Lipstick only shows portrait windows. Patch 0004 sets SDL's QtWayland content
 orientation hint to `landscape`, so lipstick configures a landscape window and
 already delivers landscape touch coordinates. The GL buffer is resized to landscape
 and handed over with `wl_surface_set_buffer_transform(WL_OUTPUT_TRANSFORM_90)`, which
